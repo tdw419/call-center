@@ -24,15 +24,15 @@
       "difficulty": "medium"
     },
     "r2": {
-      "status": "IN_PROGRESS",
+      "status": "LANDED",
       "title": "TURN over TCP/TLS 443 config, ephemeral ICE credentials, and DTLS fingerprint check",
       "ticket": ".factory/tickets/r2_turn_tls_443.md",
       "receipt": ".factory/receipts/r2_turn_tls_443.md",
       "claimed_by": "builder-phase2-tick-r2",
       "opened": "2026-12-26T20:34:38.197304+00:00",
       "claimed_at": "2026-12-26T21:40:53.610259+00:00",
-      "landed_at": null,
-      "commit": null,
+      "landed_at": "2026-12-26T21:55:40.638678+00:00",
+      "commit": "2668bcfa16c9c79d65cb19a1fcf1bf1d50a5ec26",
       "files": [
         "livekit.yaml",
         "docker-compose.yml",
