@@ -1406,6 +1406,261 @@ async def test_join_gate_borderline_review_and_admin_resolution(mod_env):
 
 
 # =========================================================================
+# TEST 12: §7 Phase 2 — adaptive periodic moderation cadence policy,
+# due-sample pull queue, and client-flag burst escalation
+# =========================================================================
+async def test_periodic_moderation_cadence_policy_due_samples_and_flag_burst(mod_env):
+    client, spy_lk, spy_mod, settings = mod_env
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    # Negative control: the due-samples pull queue requires an admin key
+    r_noauth = await client.get("/v1/admin/moderation/due-samples")
+    assert r_noauth.status_code in (401, 403)
+
+    # Trusted account: reputation 100, zero strikes, account older than the
+    # trust-age window -> baseline 20s (0.05 fps) cadence
+    reg_a = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "per-trusted-a-001", "display_name": "Trusted", "age_verified_18": True},
+        )
+    ).json()
+    # Fresh account: brand new -> low-trust 2s (0.5 fps) cadence
+    reg_b = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "per-new-b-002", "display_name": "Fresh", "age_verified_18": True},
+        )
+    ).json()
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        await conn.execute(
+            "UPDATE public_users SET created_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+            uuid.UUID(reg_a["user_id"]),
+        )
+    finally:
+        await conn.close()
+
+    enq_a = (await client.post("/v1/public/enqueue", headers=H(reg_a["access_token"]), json={"queue_name": "public-random"})).json()
+    enq_b = (await client.post("/v1/public/enqueue", headers=H(reg_b["access_token"]), json={"queue_name": "public-random"})).json()
+    await pass_join_gate(client, enq_a, "gradient_a")
+    await pass_join_gate(client, enq_b, "gradient_b")
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["symmetric"]
+    assert tick is not None  # matched -> both sessions are actively samplable
+
+    # Pull queue: both active sessions due (next_moderation_sample_at IS NULL)
+    due = (
+        await client.get("/v1/admin/moderation/due-samples", headers=ADMIN_HEADERS)
+    ).json()["sessions"]
+    entries = {e["session_id"]: e for e in due}
+    assert enq_a["session_id"] in entries
+    assert enq_b["session_id"] in entries
+
+    # DISTINCT-INPUT GATE: trusted=20s, new=2s are distinct cadences for
+    # distinct trust inputs — an identical-output-for-all-inputs reader here
+    # would mean the policy function is not wired up.
+    assert entries[enq_a["session_id"]]["cadence_seconds"] == 20
+    assert entries[enq_a["session_id"]]["stage"] == "periodic"
+    assert entries[enq_b["session_id"]]["cadence_seconds"] == 2
+    assert entries[enq_b["session_id"]]["stage"] == "periodic"
+
+    # Client edge pre-filter flag: strictly an escalation trigger -> 1s burst
+    flag1 = await client.post(
+        f"/v1/sessions/{enq_b['session_id']}/moderation/flag",
+        headers=H(enq_b["session_token"]),
+        json={"reason": "client_edge_prefilter", "source": "nsfw_pre_filter"},
+    )
+    assert flag1.status_code == 200, flag1.text
+    f1 = flag1.json()
+    assert f1["cadence_seconds"] == 1
+    assert f1["client_flag_count"] == 1
+    assert f1["stage"] == "burst_escalated"
+
+    # Flag counter advances (non-zero activity before any teardown asserts)
+    flag2 = await client.post(
+        f"/v1/sessions/{enq_b['session_id']}/moderation/flag",
+        headers=H(enq_b["session_token"]),
+        json={"reason": "text_toxicity", "source": "text_toxicity"},
+    )
+    assert flag2.status_code == 200
+    assert flag2.json()["client_flag_count"] == 2
+
+    # Due queue now shows B burst-escalated at 1s and immediately due,
+    # while trusted A stays on the 20s periodic baseline
+    due2 = (
+        await client.get("/v1/admin/moderation/due-samples", headers=ADMIN_HEADERS)
+    ).json()["sessions"]
+    e2 = {e["session_id"]: e for e in due2}
+    assert e2[enq_b["session_id"]]["cadence_seconds"] == 1
+    assert e2[enq_b["session_id"]]["stage"] == "burst_escalated"
+    assert e2[enq_a["session_id"]]["cadence_seconds"] == 20
+    assert e2[enq_a["session_id"]]["stage"] == "periodic"
+
+    # Flags are scoped: B's token cannot escalate A's session
+    cross = await client.post(
+        f"/v1/sessions/{enq_a['session_id']}/moderation/flag",
+        headers=H(enq_b["session_token"]),
+        json={"reason": "abuse", "source": "client_edge_prefilter"},
+    )
+    assert cross.status_code == 403
+
+
+# =========================================================================
+# TEST 13: §7 Phase 2 — periodic sample ingest reschedules cadence and
+# mid-call NSFW hits sever the room + rescue the innocent peer
+# =========================================================================
+async def test_periodic_sample_ingest_reschedules_and_severs_room_on_violation(mod_env):
+    client, spy_lk, spy_mod, settings = mod_env
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    reg_a = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "per-sample-a-001", "display_name": "SA", "age_verified_18": True},
+        )
+    ).json()
+    reg_b = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "per-sample-b-002", "display_name": "SB", "age_verified_18": True},
+        )
+    ).json()
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        await conn.execute(
+            "UPDATE public_users SET created_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+            uuid.UUID(reg_a["user_id"]),
+        )
+    finally:
+        await conn.close()
+
+    enq_a = (await client.post("/v1/public/enqueue", headers=H(reg_a["access_token"]), json={"queue_name": "public-random"})).json()
+    enq_b = (await client.post("/v1/public/enqueue", headers=H(reg_b["access_token"]), json={"queue_name": "public-random"})).json()
+    await pass_join_gate(client, enq_a, "gradient_a")
+    await pass_join_gate(client, enq_b, "gradient_b")
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["symmetric"]
+    assert tick is not None
+    room = tick["room_name"]
+
+    # Both sessions due immediately (schedule never initialized)
+    due = (
+        await client.get("/v1/admin/moderation/due-samples", headers=ADMIN_HEADERS)
+    ).json()["sessions"]
+    assert {e["session_id"] for e in due} >= {enq_a["session_id"], enq_b["session_id"]}
+
+    # Worker taps a clean frame from A -> pass, cadence advanced to trusted 20s
+    sample_a = await client.post(
+        f"/v1/admin/sessions/{enq_a['session_id']}/moderation/sample",
+        headers=ADMIN_HEADERS,
+        json={"frame_b64": make_test_png_b64(pattern="gradient_a"), "content_type": "image/png", "stage": "periodic"},
+    )
+    assert sample_a.status_code == 200, sample_a.text
+    sa = sample_a.json()
+    assert sa["decision"] == "pass"
+    assert sa["stage"] == "periodic"
+    assert sa["cadence_seconds"] == 20
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        row_a = await conn.fetchrow(
+            """
+            SELECT moderation_cadence_seconds, next_moderation_sample_at
+            FROM sessions WHERE id = $1
+            """,
+            uuid.UUID(enq_a["session_id"]),
+        )
+        assert row_a["moderation_cadence_seconds"] == 20
+        # NON-ZERO activity: schedule moved from NULL to a future timestamp
+        assert row_a["next_moderation_sample_at"] is not None
+        assert row_a["next_moderation_sample_at"] > datetime.now(timezone.utc)
+        chk_a = await conn.fetchrow(
+            """
+            SELECT stage, decision FROM moderation_checks
+            WHERE session_id = $1 ORDER BY checked_at DESC LIMIT 1
+            """,
+            uuid.UUID(enq_a["session_id"]),
+        )
+        assert chk_a["stage"] == "periodic" and chk_a["decision"] == "pass"
+    finally:
+        await conn.close()
+
+    # Flag B's session (client pre-filter escalation), then the worker taps a
+    # violating frame -> server-side check is NOT bypassed: reject, sever room,
+    # rescue innocent peer A, strike offender B
+    flag = await client.post(
+        f"/v1/sessions/{enq_b['session_id']}/moderation/flag",
+        headers=H(enq_b["session_token"]),
+        json={"reason": "client_edge_prefilter", "source": "nsfw_pre_filter"},
+    )
+    assert flag.status_code == 200
+
+    spy_mod.next_result = ClassifierResult(
+        nsfw_score=0.94,
+        violence_score=0.01,
+        labels=["explicit_nudity"],
+        provider="spy_moderation",
+    )
+    sample_b = await client.post(
+        f"/v1/admin/sessions/{enq_b['session_id']}/moderation/sample",
+        headers=ADMIN_HEADERS,
+        json={"frame_b64": make_test_png_b64(pattern="checker"), "content_type": "image/png", "stage": "burst_escalated"},
+    )
+    assert sample_b.status_code == 403, sample_b.text
+
+    assert room in spy_lk.deleted_rooms
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        row_b = await conn.fetchrow(
+            "SELECT state, room_name, peer_session_id FROM sessions WHERE id = $1",
+            uuid.UUID(enq_b["session_id"]),
+        )
+        assert row_b["state"] == "abandoned"
+        assert row_b["room_name"] is None
+        assert row_b["peer_session_id"] is None
+
+        rescued = await conn.fetchrow(
+            "SELECT state, room_name, peer_session_id, join_gate_status FROM sessions WHERE id = $1",
+            uuid.UUID(enq_a["session_id"]),
+        )
+        assert rescued["state"] == "queued"
+        assert rescued["room_name"] is None
+        assert rescued["peer_session_id"] is None
+        assert rescued["join_gate_status"] == "passed"
+
+        offender = await conn.fetchrow(
+            "SELECT strike_count, reputation_score, cooldown_until FROM public_users WHERE id = $1",
+            uuid.UUID(reg_b["user_id"]),
+        )
+        assert offender["strike_count"] == 1
+        assert offender["reputation_score"] == 65
+        assert offender["cooldown_until"] is not None
+
+        chk_b = await conn.fetchrow(
+            """
+            SELECT stage, decision FROM moderation_checks
+            WHERE session_id = $1 ORDER BY checked_at DESC LIMIT 1
+            """,
+            uuid.UUID(enq_b["session_id"]),
+        )
+        assert chk_b["stage"] == "burst_escalated" and chk_b["decision"] == "reject"
+
+        inc = await conn.fetchrow(
+            """
+            SELECT incident_type, severity, escalation_status
+            FROM moderation_incidents WHERE session_id = $1
+            """,
+            uuid.UUID(enq_b["session_id"]),
+        )
+        assert inc is not None
+        assert inc["incident_type"] == "nsfw_violation"
+        assert inc["escalation_status"] == "auto_enforced"
+    finally:
+        await conn.close()
+
+
+# =========================================================================
 # TEST 11: Provider adapters (OpenAI + HTTP), fail-closed outage, and pure-Python PNG dHash
 # =========================================================================
 async def test_moderation_provider_adapters_fail_closed_and_png_dhash(mod_env):
