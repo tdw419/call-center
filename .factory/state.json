@@ -1,0 +1,10 @@
+{
+  "last_fingerprint": "48d6e1a8fc903d3c",
+  "ticks_total": 1,
+  "suppressed_total": 0,
+  "wakes_total": 1,
+  "consecutive_failures": 0,
+  "transient_failures": 0,
+  "parked": false,
+  "last_tick_ts": "2026-12-26T20:58:28.047963+00:00"
+}

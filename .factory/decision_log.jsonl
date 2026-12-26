@@ -4,3 +4,4 @@
 {"actor": "operator", "rung_registered": {"rung": "r4", "difficulty": "medium"}, "ts": "2026-12-26T20:34:38.284227+00:00"}
 {"actor": "operator", "rung_registered": {"rung": "r5", "difficulty": "mechanical"}, "ts": "2026-12-26T20:34:38.327172+00:00"}
 {"actor": "operator", "rung_registered": {"rung": "r6", "difficulty": "medium"}, "ts": "2026-12-26T20:37:53.728328+00:00"}
+{"actor": "factory-tick", "tick": {"rung": "r1", "wake": "change", "resuming": false, "builder_exit": 0, "verify": "pass", "head_before": "dd569c7b6b43", "head_after": "722b5cb83e98", "receipt": ".factory/receipts/r1_periodic_moderation.md", "rung_status": "LANDED", "receipt_sidecar": null}, "ts": "2026-12-26T20:58:28.047348+00:00"}
