@@ -5,15 +5,15 @@
   "repo_head_at_lane_creation": "ac5517a76047",
   "rungs": {
     "r1": {
-      "status": "IN_PROGRESS",
+      "status": "LANDED",
       "title": "Server-side periodic and adaptive frame moderation",
       "ticket": ".factory/tickets/r1_periodic_moderation.md",
       "receipt": ".factory/receipts/r1_periodic_moderation.md",
       "claimed_by": "builder-phase2-tick-r1",
       "opened": "2026-12-26T20:34:38.152288+00:00",
       "claimed_at": "2026-12-26T20:45:55.081971+00:00",
-      "landed_at": null,
-      "commit": null,
+      "landed_at": "2026-12-26T20:58:13.567613+00:00",
+      "commit": "eef894bc34d3e12f333652fc9c936ce27ed1cbb9",
       "files": [
         "migrations/004_periodic_moderation.sql",
         "src/call_center/moderation.py",
