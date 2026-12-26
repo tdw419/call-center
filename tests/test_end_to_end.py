@@ -1749,3 +1749,352 @@ async def test_moderation_provider_adapters_fail_closed_and_png_dhash(mod_env):
     assert outage_resp.json()["join_gate_status"] == "review"
     assert outage_resp.json()["peer_blurred"] is True
     assert "classifier_error_fail_closed" in outage_resp.json()["labels"]
+
+
+# =========================================================================
+# TESTS r3: §7 Phase 2 — multi-signal virtual camera & video-injection defenses
+# =========================================================================
+
+MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+)
+DESKTOP_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+async def _queued_session(client, device_token):
+    """Register + enqueue a public session (state 'queued', gate pending)."""
+    reg = (
+        await client.post(
+            "/v1/public/register",
+            json={
+                "device_token": device_token,
+                "display_name": "VcamProbe",
+                "age_verified_18": True,
+            },
+        )
+    ).json()
+    enq = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {reg['access_token']}"},
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    assert enq["state"] == "queued"
+    return enq
+
+
+def _clean_telemetry(**overrides):
+    payload = {
+        "user_agent": DESKTOP_UA,
+        "video_input_count": 2,
+        "audio_input_count": 2,
+        "device_labels": ["Integrated Webcam", "USB Microphone"],
+        "has_touch": False,
+        "platform": "Linux x86_64",
+        "constraint_probe": {
+            "requested": {"width": 1280, "height": 720, "fps": 30},
+            "applied": {"width": 1280, "height": 720, "fps": 30},
+            "response_ms": 142,
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def test_r3_camera_telemetry_endpoint_scores_coherence_red(mod_env):
+    """RED: no ingest endpoint exists for client camera-probe telemetry and
+    device/UA coherence is neither computed nor persisted."""
+    client, spy_lk, spy_mod, settings = mod_env
+    enq = await _queued_session(client, "vcam-tele-001")
+    H = {"Authorization": f"Bearer {enq['session_token']}"}
+
+    # Clean desktop telemetry: zero risk, no burst
+    resp = await client.post(
+        f"/v1/sessions/{enq['session_id']}/camera-telemetry",
+        headers=H,
+        json=_clean_telemetry(),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["risk_score"] == 0
+    assert body["spoof_risk_score"] == 0
+    assert body["burst_recommended"] is False
+
+    # Spoofed profile: mobile UA + zero cameras + no touch + zero-latency probe
+    spoof = await client.post(
+        f"/v1/sessions/{enq['session_id']}/camera-telemetry",
+        headers=H,
+        json=_clean_telemetry(
+            user_agent=MOBILE_UA,
+            video_input_count=0,
+            audio_input_count=0,
+            device_labels=[],
+            has_touch=False,
+            platform="Linux armv8l",
+            constraint_probe={
+                "requested": {"width": 1280, "height": 720, "fps": 30},
+                "applied": {"width": 1280, "height": 720, "fps": 30},
+                "response_ms": 0,
+            },
+        ),
+    )
+    assert spoof.status_code == 200, spoof.text
+    sbody = spoof.json()
+    assert sbody["risk_score"] >= 50
+    assert sbody["burst_recommended"] is True
+    assert len(sbody["signals"]) >= 3
+    assert sbody["spoof_risk_score"] >= 50
+    assert sbody["burst_escalated"] is True
+    assert sbody["cadence_seconds"] == settings.moderation_burst_cadence_seconds
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        sess = await conn.fetchrow(
+            "SELECT spoof_risk_score, moderation_burst_until FROM sessions WHERE id = $1",
+            uuid.UUID(enq["session_id"]),
+        )
+        assert sess["spoof_risk_score"] >= 50
+        assert sess["moderation_burst_until"] is not None
+        probe_rows = await conn.fetch(
+            "SELECT risk_score, signals FROM camera_probe_signals WHERE session_id = $1 "
+            "ORDER BY created_at ASC",
+            uuid.UUID(enq["session_id"]),
+        )
+        # NON-ZERO activity: both telemetry submissions were persisted
+        assert len(probe_rows) == 2
+        assert probe_rows[0]["risk_score"] == 0
+        assert probe_rows[1]["risk_score"] >= 50
+    finally:
+        await conn.close()
+
+    # Scoped: a different session's token cannot submit telemetry here
+    other = await _queued_session(client, "vcam-tele-002")
+    cross = await client.post(
+        f"/v1/sessions/{enq['session_id']}/camera-telemetry",
+        headers={"Authorization": f"Bearer {other['session_token']}"},
+        json=_clean_telemetry(),
+    )
+    assert cross.status_code == 403
+
+
+async def test_r3_camera_telemetry_analyzer_signal_classification_red():
+    """RED: the multi-signal analyzer is missing. It must classify >=3
+    independent signals and treat virtual-cam labels strictly as a WEAK signal."""
+    import call_center.moderation as mod
+
+    analyze = getattr(mod, "analyze_camera_telemetry", None)
+    assert analyze is not None, "analyze_camera_telemetry not implemented"
+
+    clean = analyze(
+        user_agent=DESKTOP_UA,
+        video_input_count=2,
+        audio_input_count=2,
+        device_labels=["Integrated Webcam", "USB Microphone"],
+        has_touch=False,
+        platform="Linux x86_64",
+        constraint_probe={
+            "requested": {"width": 1280, "height": 720, "fps": 30},
+            "applied": {"width": 1280, "height": 720, "fps": 30},
+            "response_ms": 142,
+        },
+    )
+    assert clean.risk_score == 0
+    assert clean.signals == []
+    assert clean.burst_recommended is False
+
+    # DISTINCT-INPUT GATE: distinct spoofing profiles must produce distinct
+    # signal classifications — identical-output-for-all-inputs is a broken
+    # analyzer, not a pass.
+    profiles = {
+        "mobile_zero_cam": analyze(
+            user_agent=MOBILE_UA,
+            video_input_count=0,
+            audio_input_count=0,
+            device_labels=[],
+            has_touch=False,
+            platform="Linux armv8l",
+        ),
+        "zero_latency_probe": analyze(
+            user_agent=DESKTOP_UA,
+            video_input_count=2,
+            audio_input_count=2,
+            device_labels=["Integrated Webcam"],
+            has_touch=False,
+            platform="Linux x86_64",
+            constraint_probe={
+                "requested": {"width": 1280, "height": 720, "fps": 30},
+                "applied": {"width": 640, "height": 360, "fps": 5},
+                "response_ms": 0,
+            },
+        ),
+        "virtual_label_only": analyze(
+            user_agent=DESKTOP_UA,
+            video_input_count=2,
+            audio_input_count=2,
+            device_labels=["OBS Virtual Camera"],
+            has_touch=False,
+            platform="Linux x86_64",
+        ),
+    }
+    sig_sets = {k: tuple(s["signal"] for s in v.signals) for k, v in profiles.items()}
+    assert len(set(sig_sets.values())) == len(profiles), sig_sets
+
+    # Mobile UA + zero cameras + touch mismatch: strong profile -> burst
+    assert profiles["mobile_zero_cam"].risk_score >= 50
+    assert profiles["mobile_zero_cam"].burst_recommended is True
+
+    # Constraint probe anomalies: non-responsive (0ms) + applied mismatch
+    probe_signals = set(sig_sets["zero_latency_probe"])
+    assert "probe_nonresponsive" in probe_signals
+    assert "probe_constraint_mismatch" in probe_signals
+
+    # Virtual-cam label alone is a WEAK signal: raises risk, never bursts
+    assert profiles["virtual_label_only"].risk_score > 0
+    assert profiles["virtual_label_only"].risk_score < 50
+    assert profiles["virtual_label_only"].burst_recommended is False
+
+    # Abnormal latency variance: suspiciously constant probe latency
+    constant = analyze(
+        user_agent=DESKTOP_UA,
+        video_input_count=2,
+        audio_input_count=2,
+        device_labels=["Integrated Webcam"],
+        has_touch=False,
+        platform="Linux x86_64",
+        constraint_probe={
+            "requested": {"width": 1280, "height": 720, "fps": 30},
+            "applied": {"width": 1280, "height": 720, "fps": 30},
+            "response_ms": 42,
+            "response_ms_history": [42, 42, 42, 42],
+        },
+    )
+    const_signals = {s["signal"] for s in constant.signals}
+    assert "probe_latency_zero_variance" in const_signals
+
+
+async def test_r3_static_frame_injection_detection_red(mod_env):
+    """RED: identical static frames across consecutive moderation checks are
+    not detected as a static video-injection."""
+    client, spy_lk, spy_mod, settings = mod_env
+    enq = await _queued_session(client, "vcam-static-001")
+    frame = make_test_png_b64(pattern="flat_static")
+
+    detections = []
+    for _ in range(3):
+        resp = await client.post(
+            f"/v1/admin/sessions/{enq['session_id']}/moderation/sample",
+            headers=ADMIN_HEADERS,
+            json={"frame_b64": frame, "content_type": "image/png", "stage": "periodic"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["decision"] == "pass"
+        detections.append(body.get("spoof", {}).get("detection"))
+    assert detections[-1] == "static_frames", detections
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        sess = await conn.fetchrow(
+            "SELECT spoof_risk_score, moderation_burst_until FROM sessions WHERE id = $1",
+            uuid.UUID(enq["session_id"]),
+        )
+        # NON-ZERO activity: risk actually accrued from repeated static frames
+        assert sess["spoof_risk_score"] > 0
+        assert sess["moderation_burst_until"] is not None
+    finally:
+        await conn.close()
+
+
+async def test_r3_abab_looping_frame_detection_red(mod_env):
+    """RED: a short A-B-A-B repeating frame loop across consecutive checks is
+    not detected as a looping video-injection."""
+    client, spy_lk, spy_mod, settings = mod_env
+    enq = await _queued_session(client, "vcam-loop-001")
+
+    # DISTINCT-INPUT GATE: A and B are genuinely distinct, non-degenerate phashes
+    phash_a = compute_frame_phash(make_test_png(pattern="gradient_a"))
+    phash_b = compute_frame_phash(make_test_png(pattern="gradient_b"))
+    assert phash_a != 0 and phash_b != 0
+    assert phash_hamming_distance(phash_a, phash_b) > 2
+
+    detections = []
+    for pattern in ("gradient_a", "gradient_b", "gradient_a", "gradient_b"):
+        resp = await client.post(
+            f"/v1/admin/sessions/{enq['session_id']}/moderation/sample",
+            headers=ADMIN_HEADERS,
+            json={
+                "frame_b64": make_test_png_b64(pattern=pattern),
+                "content_type": "image/png",
+                "stage": "periodic",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["decision"] == "pass"
+        detections.append(body.get("spoof", {}).get("detection"))
+    assert detections[-1] == "looping_frames", detections
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        sess = await conn.fetchrow(
+            "SELECT spoof_risk_score FROM sessions WHERE id = $1",
+            uuid.UUID(enq["session_id"]),
+        )
+        # Risk crossed the burst threshold (50) -> incident logged
+        assert sess["spoof_risk_score"] >= 50
+        inc = await conn.fetchrow(
+            """
+            SELECT incident_type, severity, escalation_status
+            FROM moderation_incidents WHERE session_id = $1
+            """,
+            uuid.UUID(enq["session_id"]),
+        )
+        assert inc is not None
+        assert inc["incident_type"] == "virtual_cam_spoof"
+        assert inc["escalation_status"] == "pending_human_review"
+    finally:
+        await conn.close()
+
+
+async def test_r3_legitimate_varied_frames_no_false_positive(mod_env):
+    """FP guard: legitimate hardware with varied live frames must accrue zero
+    spoof risk and log no incident."""
+    client, spy_lk, spy_mod, settings = mod_env
+    enq = await _queued_session(client, "vcam-clean-001")
+
+    for pattern in ("gradient_a", "gradient_b", "checker", "gradient_a"):
+        resp = await client.post(
+            f"/v1/admin/sessions/{enq['session_id']}/moderation/sample",
+            headers=ADMIN_HEADERS,
+            json={
+                "frame_b64": make_test_png_b64(pattern=pattern),
+                "content_type": "image/png",
+                "stage": "periodic",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["decision"] == "pass"
+        assert body["spoof"]["detection"] is None
+        assert body["spoof"]["burst_escalated"] is False
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        sess = await conn.fetchrow(
+            "SELECT spoof_risk_score, moderation_burst_until FROM sessions WHERE id = $1",
+            uuid.UUID(enq["session_id"]),
+        )
+        assert sess["spoof_risk_score"] == 0
+        assert sess["moderation_burst_until"] is None
+        inc = await conn.fetchval(
+            "SELECT COUNT(*) FROM moderation_incidents WHERE session_id = $1",
+            uuid.UUID(enq["session_id"]),
+        )
+        assert inc == 0
+    finally:
+        await conn.close()
