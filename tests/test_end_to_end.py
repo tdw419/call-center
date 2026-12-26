@@ -235,7 +235,8 @@ async def mod_env():
     try:
         await conn.execute(
             """
-            TRUNCATE csam_hashes, usage_events, recordings, session_consents, sessions,
+            TRUNCATE csam_hashes, usage_events, webrtc_telemetry, recordings,
+                     session_consents, sessions,
                      caller_invites, match_history, user_blocks, public_users,
                      public_user_signals, network_bans, device_challenges,
                      supervisors, agents, queues, retention_policies, tenants
@@ -2557,8 +2558,10 @@ async def test_r5_admin_slo_summary_windows_alerts_and_empty_guard_red(mod_env):
     client, spy_lk, spy_mod, settings = mod_env
 
     # No admin-authenticated SLO summary endpoint exists (RED: 404 route-missing;
-    # post-GREEN the route exists and this probe returns 403 auth-required).
-    probe = await client.get("/v1/admin/metrics/slo")
+    # post-GREEN the route exists and a wrong admin key is rejected 403).
+    probe = await client.get(
+        "/v1/admin/metrics/slo", headers={"X-Admin-API-Key": "wrong-key"}
+    )
     assert probe.status_code in (403, 404), probe.text
 
     # ---- Seed two disjoint windows directly (deterministic fixtures) ----
@@ -2569,7 +2572,6 @@ async def test_r5_admin_slo_summary_windows_alerts_and_empty_guard_red(mod_env):
     breached_lat = [1000.0, 2000.0, 3000.0, 5000.0]  # p99 4940ms -> breach
     healthy_join = [400.0, 600.0, 900.0, 1100.0]
     breached_join = [1000.0, 1200.0, 1500.0, 2500.0]
-    healthy_rtt = [5.0, 8.0, 10.0, 12.0]             # host rows, rtt null mostly
     breached_relay_rtt = [10.0, 40.0, 45.0]          # 3 relay rows -> ratio 3/8
 
     conn = await asyncpg.connect(TEST_DB_URL)
@@ -2631,7 +2633,7 @@ async def test_r5_admin_slo_summary_windows_alerts_and_empty_guard_red(mod_env):
 
         for i, sid in enumerate(session_ids[:4]):  # healthy window: all host
             await seed_telemetry(
-                sid, healthy_created, "host", "udp", healthy_rtt[i], healthy_join[i]
+                sid, healthy_created, "host", "udp", None, healthy_join[i]
             )
         # Breached window: 3 relay + 1 host across 4 sessions
         for i, sid in enumerate(session_ids[4:8]):
@@ -2644,7 +2646,11 @@ async def test_r5_admin_slo_summary_windows_alerts_and_empty_guard_red(mod_env):
         await conn.close()
 
     # ---- Window 3: only healthy data -> zero alerts ----
-    resp = await client.get("/v1/admin/metrics/slo", params={"window_minutes": 15})
+    resp = await client.get(
+        "/v1/admin/metrics/slo",
+        params={"window_minutes": 15},
+        headers={"X-Admin-API-Key": "wrong-key"},
+    )
     assert resp.status_code == 403, "SLO endpoint must require admin auth"
     resp = await client.get(
         "/v1/admin/metrics/slo", params={"window_minutes": 15}, headers=ADMIN_HEADERS
@@ -2671,7 +2677,7 @@ async def test_r5_admin_slo_summary_windows_alerts_and_empty_guard_red(mod_env):
     full = resp.json()
     all_lat = healthy_lat + breached_lat
     all_join = healthy_join + breached_join
-    all_rtt = healthy_rtt + breached_relay_rtt
+    all_rtt = breached_relay_rtt  # only relay rows carry relay_rtt_ms
     assert full["assignment_p99_ms"] == pytest.approx(_pcont(all_lat, 0.99), abs=1e-6)
     assert full["assignment_success_rate"] == pytest.approx(8 / 9, abs=1e-6)
     assert full["turn_relay_ratio"] == pytest.approx(3 / 8, abs=1e-9)

@@ -2089,6 +2089,189 @@ def create_app(
             ),
         }
 
+    # ---------- 6b-2. r5: WebRTC transport telemetry ingestion ----------
+
+    class WebRTCTelemetryRequest(BaseModel):
+        candidate_type: Literal["host", "srflx", "prflx", "relay"]
+        transport_protocol: Literal["udp", "tcp", "tls"]
+        relay_rtt_ms: float | None = Field(default=None, ge=0, le=60000)
+        join_latency_ms: float | None = Field(default=None, ge=0, le=600000)
+
+    @app.post("/v1/sessions/{session_id}/telemetry/webrtc")
+    async def submit_webrtc_telemetry(
+        session_id: UUID,
+        body: WebRTCTelemetryRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Ingest client WebRTC getStats() transport telemetry (ICE candidate
+        type, transport protocol, relay RTT, join latency) feeding the TURN
+        relay-ratio / relay-RTT / join-latency SLO windows (blueprint §7)."""
+        if actor.role not in ("caller", "agent") or actor.session_id != session_id:
+            raise HTTPException(
+                403, "Only the session caller or agent can submit WebRTC telemetry"
+            )
+
+        async with request.app.state.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO webrtc_telemetry
+                    (tenant_id, session_id, candidate_type, transport_protocol,
+                     relay_rtt_ms, join_latency_ms)
+                SELECT tenant_id, id, $3, $4, $5, $6
+                FROM sessions
+                WHERE tenant_id = $1 AND id = $2
+                  AND state IN ('queued', 'matched', 'connecting', 'active')
+                RETURNING reported_at
+                """,
+                actor.tenant_id,
+                session_id,
+                body.candidate_type,
+                body.transport_protocol,
+                body.relay_rtt_ms,
+                body.join_latency_ms,
+            )
+        if not row:
+            raise HTTPException(404, "Active session not found")
+
+        return {
+            "session_id": str(session_id),
+            "candidate_type": body.candidate_type,
+            "transport_protocol": body.transport_protocol,
+            "relay_rtt_ms": body.relay_rtt_ms,
+            "join_latency_ms": body.join_latency_ms,
+            "reported_at": row["reported_at"].isoformat(),
+        }
+
+    # ---------- 6b-3. r5: Admin SLO summary & alert evaluation ----------
+
+    @app.get("/v1/admin/metrics/slo", dependencies=[Depends(require_admin)])
+    async def admin_metrics_slo(
+        request: Request,
+        window_minutes: int = Query(default=60, ge=1, le=1440),
+    ):
+        """Windowed matchmaking/WebRTC SLO summary with blueprint alert
+        evaluation (§2/§7). Exact percentiles via PERCENTILE_CONT; zero-sample
+        windows return null metrics and never divide by zero."""
+        async with request.app.state.pool.acquire() as conn:
+            assignment = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) AS total_sessions,
+                    COUNT(matched_at) AS matched_sessions,
+                    PERCENTILE_CONT(0.99) WITHIN GROUP (
+                        ORDER BY EXTRACT(EPOCH FROM (matched_at - created_at)) * 1000
+                    ) AS assignment_p99_ms
+                FROM sessions
+                WHERE created_at >= NOW() - make_interval(mins => $1)
+                """,
+                window_minutes,
+            )
+            transport = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) AS total_reports,
+                    COUNT(*) FILTER (WHERE candidate_type = 'relay') AS relay_reports,
+                    PERCENTILE_CONT(0.95) WITHIN GROUP (
+                        ORDER BY relay_rtt_ms
+                    ) AS relay_rtt_p95_ms,
+                    PERCENTILE_CONT(0.95) WITHIN GROUP (
+                        ORDER BY join_latency_ms
+                    ) AS join_latency_p95_ms
+                FROM webrtc_telemetry
+                WHERE reported_at >= NOW() - make_interval(mins => $1)
+                """,
+                window_minutes,
+            )
+
+        total_sessions = assignment["total_sessions"] or 0
+        matched_sessions = assignment["matched_sessions"] or 0
+        total_reports = transport["total_reports"] or 0
+        relay_reports = transport["relay_reports"] or 0
+
+        assignment_p99_ms = (
+            round(float(assignment["assignment_p99_ms"]), 2)
+            if assignment["assignment_p99_ms"] is not None
+            else None
+        )
+        assignment_success_rate = (
+            round(matched_sessions / total_sessions, 6) if total_sessions > 0 else None
+        )
+        turn_relay_ratio = (
+            round(relay_reports / total_reports, 6) if total_reports > 0 else None
+        )
+        relay_rtt_p95_ms = (
+            round(float(transport["relay_rtt_p95_ms"]), 2)
+            if transport["relay_rtt_p95_ms"] is not None
+            else None
+        )
+        join_latency_p95_ms = (
+            round(float(transport["join_latency_p95_ms"]), 2)
+            if transport["join_latency_p95_ms"] is not None
+            else None
+        )
+
+        # Blueprint §7 alert thresholds (consumer-market SLO gates).
+        alerts: list[dict[str, Any]] = []
+        if turn_relay_ratio is not None and turn_relay_ratio > 0.35:
+            alerts.append(
+                {
+                    "alert": "turn_relay_ratio_high",
+                    "metric": "turn_relay_ratio",
+                    "value": turn_relay_ratio,
+                    "threshold": 0.35,
+                }
+            )
+        if assignment_p99_ms is not None and assignment_p99_ms > 4000.0:
+            alerts.append(
+                {
+                    "alert": "assignment_p99_breach",
+                    "metric": "assignment_p99_ms",
+                    "value": assignment_p99_ms,
+                    "threshold": 4000.0,
+                }
+            )
+        if relay_rtt_p95_ms is not None and relay_rtt_p95_ms > 30.0:
+            alerts.append(
+                {
+                    "alert": "relay_rtt_high",
+                    "metric": "relay_rtt_p95_ms",
+                    "value": relay_rtt_p95_ms,
+                    "threshold": 30.0,
+                }
+            )
+        if assignment_success_rate is not None and assignment_success_rate < 0.979:
+            alerts.append(
+                {
+                    "alert": "assignment_success_rate_low",
+                    "metric": "assignment_success_rate",
+                    "value": assignment_success_rate,
+                    "threshold": 0.979,
+                }
+            )
+
+        return {
+            "window_minutes": window_minutes,
+            "assignment_p99_ms": assignment_p99_ms,
+            "assignment_success_rate": assignment_success_rate,
+            "turn_relay_ratio": turn_relay_ratio,
+            "relay_rtt_p95_ms": relay_rtt_p95_ms,
+            "join_latency_p95_ms": join_latency_p95_ms,
+            "sample_counts": {
+                "sessions": total_sessions,
+                "matched_sessions": matched_sessions,
+                "webrtc_reports": total_reports,
+                "relay_reports": relay_reports,
+            },
+            "thresholds": {
+                "turn_relay_ratio": 0.35,
+                "assignment_p99_ms": 4000.0,
+                "relay_rtt_p95_ms": 30.0,
+                "assignment_success_rate": 0.979,
+            },
+            "alerts": alerts,
+        }
+
     class AdminPeriodicSampleRequest(JoinGateRequest):
         stage: Literal["periodic", "burst_escalated", "report_triggered"] = "periodic"
 
