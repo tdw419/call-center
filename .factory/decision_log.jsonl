@@ -5,3 +5,5 @@
 {"actor": "operator", "rung_registered": {"rung": "r5", "difficulty": "mechanical"}, "ts": "2026-12-26T20:34:38.327172+00:00"}
 {"actor": "operator", "rung_registered": {"rung": "r6", "difficulty": "medium"}, "ts": "2026-12-26T20:37:53.728328+00:00"}
 {"actor": "factory-tick", "tick": {"rung": "r1", "wake": "change", "resuming": false, "builder_exit": 0, "verify": "pass", "head_before": "dd569c7b6b43", "head_after": "722b5cb83e98", "receipt": ".factory/receipts/r1_periodic_moderation.md", "rung_status": "LANDED", "receipt_sidecar": null}, "ts": "2026-12-26T20:58:28.047348+00:00"}
+{"actor": "factory-tick", "tick": {"rung": "r2", "wake": "change", "resuming": false, "builder_exit": 0, "verify": "pass", "head_before": "722b5cb83e98", "head_after": "59e957920ca1", "receipt": ".factory/receipts/r2_turn_tls_443.md", "rung_status": "LANDED", "receipt_sidecar": null}, "ts": "2026-12-26T21:57:06.896656+00:00"}
+{"actor": "operator", "rung_updated": {"rung": "r6", "status": "DRAFT"}, "ts": "2026-12-26T22:06:01.969946+00:00"}
