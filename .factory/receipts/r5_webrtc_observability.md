@@ -38,7 +38,7 @@ idx_webrtc_telemetry_window
 idx_sessions_assignment_slo
 ```
 
-## RED evidence (gate proven failable before GREEN)
+RED leg (gate proven failable before GREEN — pytest -k r5 while routes/table were absent):
 ```bash
 .venv/bin/python -m pytest -q tests/test_end_to_end.py -k "r5"
 >       assert r1.status_code == 200, r1.text
