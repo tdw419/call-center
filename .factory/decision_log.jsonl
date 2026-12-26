@@ -11,3 +11,4 @@
 {"actor": "factory-tick", "tick_failed": {"rung": "r4", "problem": "builder TIMEOUT after 1500s", "verify": null, "transient": true, "head_before": "812087cffdd9", "head_after": null}, "ts": "2026-12-26T23:17:28.345256+00:00"}
 {"actor": "factory-tick", "tick": {"rung": "r4", "wake": "change", "resuming": true, "builder_exit": 0, "verify": "pass", "head_before": "4dd38b2710f3", "head_after": "a5a6dd14c12f", "receipt": ".factory/receipts/r4_strong_device_identity.md", "rung_status": "LANDED", "receipt_sidecar": null}, "ts": "2026-12-26T23:20:45.682660+00:00"}
 {"actor": "operator", "rung_updated": {"rung": "r5", "status": "IN_PROGRESS", "claimed_by": "builder-phase2-tick-r5"}, "ts": "2026-12-26T23:28:10.049968+00:00"}
+{"actor": "operator", "rung_updated": {"rung": "r5", "status": "LANDED", "commit": "592bfb404fcabcf22b8795d3b5d8169e5c6ece59"}, "ts": "2026-12-26T23:38:19.041156+00:00"}
