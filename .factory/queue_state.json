@@ -63,13 +63,13 @@
       "difficulty": "medium"
     },
     "r4": {
-      "status": "OPEN",
+      "status": "IN_PROGRESS",
       "title": "Stronger device identity and ban-evasion hardening",
       "ticket": ".factory/tickets/r4_strong_device_identity.md",
       "receipt": ".factory/receipts/r4_strong_device_identity.md",
-      "claimed_by": null,
+      "claimed_by": "builder-phase2-tick-r4",
       "opened": "2026-12-26T20:34:38.283143+00:00",
-      "claimed_at": null,
+      "claimed_at": "2026-12-26T22:58:08+00:00",
       "landed_at": null,
       "commit": null,
       "files": [

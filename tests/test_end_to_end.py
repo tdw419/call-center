@@ -1,4 +1,5 @@
 import base64
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -20,6 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from call_center.app import create_app  # noqa: E402
 from call_center.config import Settings  # noqa: E402
+from call_center.ed25519 import ed25519_public_key, ed25519_sign  # noqa: E402
 from call_center.livekit_client import LiveKitGateway  # noqa: E402
 from call_center.moderation import (  # noqa: E402
     ClassifierResult,
@@ -2100,3 +2102,336 @@ async def test_r3_legitimate_varied_frames_no_false_positive(mod_env):
         assert inc == 0
     finally:
         await conn.close()
+
+
+# =========================================================================
+# r4: Stronger device identity and ban-evasion hardening (Blueprint §2/§4/§6)
+# =========================================================================
+
+
+def _as_ip_client(base_client: httpx.AsyncClient, ip: str) -> httpx.AsyncClient:
+    """A second client bound to a specific client IP via the ASGI scope."""
+    app = base_client._transport.app
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=(ip, 51000)),
+        base_url="http://test",
+    )
+
+
+async def _register_and_hard_ban(client, *, ip, device_token, fingerprint):
+    """Register an abuser (with a hardware fingerprint) from ``ip`` and hard-ban
+    them through the real CSAM join-gate enforcement path. Returns user_id."""
+    bad_png = make_test_png(pattern="gradient_a")
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+    async with _as_ip_client(client, ip) as c:
+        reg = await c.post(
+            "/v1/public/register",
+            json={
+                "device_token": device_token,
+                "display_name": "Abuser",
+                "age_verified_18": True,
+                "fingerprint": fingerprint,
+            },
+        )
+        assert reg.status_code == 200, reg.text
+        user = reg.json()
+        enq = (
+            await c.post(
+                "/v1/public/enqueue",
+                headers=H(user["access_token"]),
+                json={"queue_name": "public-random"},
+            )
+        ).json()
+        jg = await c.post(
+            f"/v1/sessions/{enq['session_id']}/join-gate",
+            headers=H(enq["session_token"]),
+            json={
+                "frame_b64": base64.b64encode(bad_png).decode("ascii"),
+                "content_type": "image/png",
+            },
+        )
+        assert jg.status_code == 403, jg.text
+        return user["user_id"]
+
+
+async def test_r4_banned_fingerprint_blocks_fresh_token_evasion_red(mod_env):
+    """RED leg 1 (ticket): a banned user must NOT be able to evade a hard ban
+    by registering a fresh random device_token from the same hardware
+    fingerprint / network."""
+    client, _spy_lk, _spy_mod, _settings = mod_env
+    FP = "hw-fp-evasion-abc123"
+    await _register_and_hard_ban(
+        client, ip="203.0.113.10", device_token="r4-abuser-dev-01", fingerprint=FP
+    )
+
+    # Pre-state (non-zero activity): the ban is real — SAME device_token rejected
+    same = await client.post(
+        "/v1/public/register",
+        json={"device_token": "r4-abuser-dev-01", "display_name": "Abuser", "age_verified_18": True},
+    )
+    assert same.status_code == 403, same.text
+
+    # Evasion attempt: NEW random device_token, same fingerprint, same /24
+    fresh_token = uuid.uuid4().hex + uuid.uuid4().hex
+    async with _as_ip_client(client, "203.0.113.77") as c:
+        ev = await c.post(
+            "/v1/public/register",
+            json={
+                "device_token": fresh_token,
+                "display_name": "Evader",
+                "age_verified_18": True,
+                "fingerprint": FP,
+            },
+        )
+    assert ev.status_code == 403, (
+        f"BAN EVASION: fresh device_token with banned fingerprint accepted: "
+        f"{ev.status_code} {ev.text}"
+    )
+
+
+async def test_r4_device_challenge_keypair_pop_flow_red(mod_env):
+    """RED leg 2 (ticket): server-issued device challenge binds a client
+    keypair via proof-of-possession; single-use, replay-proof."""
+    client, _spy_lk, _spy_mod, _settings = mod_env
+    seed = uuid.uuid4().bytes + uuid.uuid4().bytes
+    pk_b64 = base64.b64encode(ed25519_public_key(seed)).decode()
+    async with _as_ip_client(client, "198.51.100.7") as c:
+        ch = await c.post(
+            "/v1/public/device/challenge",
+            json={"public_key": pk_b64, "fingerprint": "hw-fp-pop-1"},
+        )
+        assert ch.status_code == 200, ch.text
+        chj = ch.json()
+        nonce = base64.b64decode(chj["nonce"])
+        sig = base64.b64encode(ed25519_sign(nonce, seed)).decode()
+
+        reg = await c.post(
+            "/v1/public/register",
+            json={
+                "device_token": "r4-pop-dev-01",
+                "age_verified_18": True,
+                "public_key": pk_b64,
+                "challenge_id": chj["challenge_id"],
+                "signature": sig,
+            },
+        )
+        assert reg.status_code == 200, reg.text
+        assert reg.json()["attestation_level"] == "keypair_pop"
+
+        # Replay: a consumed single-use challenge must NOT re-bind an account
+        replay = await c.post(
+            "/v1/public/register",
+            json={
+                "device_token": "r4-pop-dev-02",
+                "age_verified_18": True,
+                "public_key": pk_b64,
+                "challenge_id": chj["challenge_id"],
+                "signature": sig,
+            },
+        )
+        assert replay.status_code == 403, f"CHALLENGE REPLAY ACCEPTED: {replay.text}"
+
+        # Forged proof: different key signs the nonce for the same challenge key
+        ch2 = await c.post("/v1/public/device/challenge", json={"public_key": pk_b64})
+        assert ch2.status_code == 200, ch2.text
+        other_seed = uuid.uuid4().bytes + uuid.uuid4().bytes
+        bad_sig = base64.b64encode(
+            ed25519_sign(base64.b64decode(ch2.json()["nonce"]), other_seed)
+        ).decode()
+        forged = await c.post(
+            "/v1/public/register",
+            json={
+                "device_token": "r4-pop-dev-03",
+                "age_verified_18": True,
+                "public_key": pk_b64,
+                "challenge_id": ch2.json()["challenge_id"],
+                "signature": bad_sig,
+            },
+        )
+        assert forged.status_code == 403, f"FORGED SIGNATURE ACCEPTED: {forged.text}"
+
+
+async def test_r4_expired_challenge_rejected_red(mod_env):
+    """Short-lived challenges: an expired nonce must not grant proof-of-possession."""
+    client, _spy_lk, _spy_mod, _settings = mod_env
+    seed = uuid.uuid4().bytes + uuid.uuid4().bytes
+    pk_b64 = base64.b64encode(ed25519_public_key(seed)).decode()
+    async with _as_ip_client(client, "198.51.100.8") as c:
+        ch = (
+            await c.post("/v1/public/device/challenge", json={"public_key": pk_b64})
+        ).json()
+        assert "challenge_id" in ch
+        conn = await asyncpg.connect(TEST_DB_URL)
+        try:
+            await conn.execute(
+                "UPDATE device_challenges SET expires_at = NOW() - INTERVAL '1 minute' "
+                "WHERE id = $1",
+                uuid.UUID(ch["challenge_id"]),
+            )
+        finally:
+            await conn.close()
+        sig = base64.b64encode(
+            ed25519_sign(base64.b64decode(ch["nonce"]), seed)
+        ).decode()
+        reg = await c.post(
+            "/v1/public/register",
+            json={
+                "device_token": "r4-pop-expired-01",
+                "age_verified_18": True,
+                "public_key": pk_b64,
+                "challenge_id": ch["challenge_id"],
+                "signature": sig,
+            },
+        )
+        assert reg.status_code == 403, f"EXPIRED CHALLENGE ACCEPTED: {reg.text}"
+
+
+async def test_r4_flagged_subnet_caps_trust_and_forces_burst_red(mod_env):
+    """A hard-banned fingerprint also poisons its /24 as a time-bounded risk
+    signal: same-subnet fresh registrations are allowed but trust-downgraded
+    (capped reputation + forced burst moderation), and the risk signal expires."""
+    client, _spy_lk, _spy_mod, settings = mod_env
+    await _register_and_hard_ban(
+        client, ip="203.0.113.10", device_token="r4-sub-abuser-01", fingerprint="hw-fp-sub-a"
+    )
+
+    # The ban recorded a NON-hard, time-bounded subnet risk signal
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        risk = await conn.fetchrow(
+            "SELECT hard_block, expires_at FROM network_bans WHERE signal_kind = 'subnet' LIMIT 1"
+        )
+        assert risk is not None, "No subnet risk signal recorded on hard ban"
+        assert risk["hard_block"] is False
+        assert risk["expires_at"] > datetime.now(timezone.utc)
+    finally:
+        await conn.close()
+
+    # Distinct-input control: a DIFFERENT subnet is unaffected (full trust)
+    ctl = await client.post(
+        "/v1/public/register",
+        json={"device_token": "r4-sub-control-01", "age_verified_18": True, "fingerprint": "hw-fp-sub-ctl"},
+    )
+    assert ctl.status_code == 200, ctl.text
+    assert ctl.json()["reputation_score"] == 100, ctl.text
+
+    # Same subnet, different fingerprint, fresh token: allowed but degraded
+    async with _as_ip_client(client, "203.0.113.99") as c:
+        reg = await c.post(
+            "/v1/public/register",
+            json={"device_token": "r4-sub-evader-01", "age_verified_18": True, "fingerprint": "hw-fp-sub-b"},
+        )
+        assert reg.status_code == 200, reg.text
+        assert reg.json()["reputation_score"] <= settings.network_flagged_subnet_reputation_cap
+        enq = (
+            await c.post(
+                "/v1/public/enqueue",
+                headers={"Authorization": f"Bearer {reg.json()['access_token']}"},
+                json={"queue_name": "public-random"},
+            )
+        ).json()
+
+        # Expired risk signal must no longer flag fresh registrations
+        conn = await asyncpg.connect(TEST_DB_URL)
+        try:
+            await conn.execute(
+                "UPDATE network_bans SET expires_at = NOW() - INTERVAL '1 minute' "
+                "WHERE signal_kind = 'subnet'"
+            )
+            post_exp = await c.post(
+                "/v1/public/register",
+                json={"device_token": "r4-sub-postexp-01", "age_verified_18": True, "fingerprint": "hw-fp-sub-d"},
+            )
+            assert post_exp.status_code == 200, post_exp.text
+            assert post_exp.json()["reputation_score"] == 100, post_exp.text
+        finally:
+            await conn.close()
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        sig_row = await conn.fetchrow(
+            "SELECT flagged_subnet, attestation_level FROM public_user_signals WHERE user_id = $1",
+            uuid.UUID(reg.json()["user_id"]),
+        )
+        assert sig_row is not None
+        assert sig_row["flagged_subnet"] is True
+        assert sig_row["attestation_level"] == "legacy_token"
+        sess = await conn.fetchrow(
+            "SELECT moderation_burst_until FROM sessions WHERE id = $1",
+            uuid.UUID(enq["session_id"]),
+        )
+        assert sess["moderation_burst_until"] is not None, "Flagged subnet did not force burst moderation"
+        assert sess["moderation_burst_until"] > datetime.now(timezone.utc)
+    finally:
+        await conn.close()
+
+
+async def test_r4_attestation_policy_and_platform_hook_red(mod_env):
+    """Backward compat (legacy_token default) + pluggable platform attestation
+    hook + config-enforced attestation requirement."""
+    client, _spy_lk, _spy_mod, _settings = mod_env
+    app = client._transport.app
+
+    # Legacy token registration still works by default (backward compat)
+    reg = await client.post(
+        "/v1/public/register",
+        json={"device_token": "r4-legacy-dev-01", "age_verified_18": True},
+    )
+    assert reg.status_code == 200, reg.text
+    assert reg.json()["attestation_level"] == "legacy_token"
+
+    # Pluggable platform attestation hook (stand-in for Play Integrity / App Attest)
+    app.state.device_attestation_hooks["test_vendor"] = (
+        lambda token: token == "good-attestation-token"
+    )
+    plat = await client.post(
+        "/v1/public/register",
+        json={
+            "device_token": "r4-plat-dev-01",
+            "age_verified_18": True,
+            "attestation_provider": "test_vendor",
+            "attestation_token": "good-attestation-token",
+        },
+    )
+    assert plat.status_code == 200, plat.text
+    assert plat.json()["attestation_level"] == "platform_attested"
+
+    bad = await client.post(
+        "/v1/public/register",
+        json={
+            "device_token": "r4-plat-dev-02",
+            "age_verified_18": True,
+            "attestation_provider": "test_vendor",
+            "attestation_token": "forged-token",
+        },
+    )
+    assert bad.status_code == 403, f"Forged platform attestation accepted: {bad.text}"
+
+    unknown = await client.post(
+        "/v1/public/register",
+        json={
+            "device_token": "r4-plat-dev-03",
+            "age_verified_18": True,
+            "attestation_provider": "unregistered_vendor",
+            "attestation_token": "whatever",
+        },
+    )
+    assert unknown.status_code == 400, f"Unknown attestation provider accepted: {unknown.text}"
+
+    # Policy knob: require attestation -> legacy registrations hard-fail
+    app.state.settings = replace(app.state.settings, device_require_attestation=True)
+    legacy2 = await client.post(
+        "/v1/public/register",
+        json={"device_token": "r4-legacy-dev-02", "age_verified_18": True},
+    )
+    assert legacy2.status_code == 403, "Legacy registration allowed while attestation required"
+    plat2 = await client.post(
+        "/v1/public/register",
+        json={
+            "device_token": "r4-plat-dev-04",
+            "age_verified_18": True,
+            "attestation_provider": "test_vendor",
+            "attestation_token": "good-attestation-token",
+        },
+    )
+    assert plat2.status_code == 200, plat2.text
