@@ -237,6 +237,7 @@ async def mod_env():
             """
             TRUNCATE csam_hashes, usage_events, recordings, session_consents, sessions,
                      caller_invites, match_history, user_blocks, public_users,
+                     public_user_signals, network_bans, device_challenges,
                      supervisors, agents, queues, retention_policies, tenants
             CASCADE
             """
@@ -2123,6 +2124,17 @@ async def _register_and_hard_ban(client, *, ip, device_token, fingerprint):
     them through the real CSAM join-gate enforcement path. Returns user_id."""
     bad_png = make_test_png(pattern="gradient_a")
     H = lambda tok: {"Authorization": f"Bearer {tok}"}
+    # Register the reference hash for the bad frame (exact-match short-circuit)
+    reg_hash = await client.post(
+        "/v1/admin/moderation/csam-hashes",
+        headers=ADMIN_HEADERS,
+        json={
+            "source": "ncmec_voluntary",
+            "frame_b64": base64.b64encode(bad_png).decode("ascii"),
+            "notes": "r4 evasion-test synthetic hash",
+        },
+    )
+    assert reg_hash.status_code == 200, reg_hash.text
     async with _as_ip_client(client, ip) as c:
         reg = await c.post(
             "/v1/public/register",

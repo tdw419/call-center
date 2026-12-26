@@ -43,6 +43,13 @@ class Settings:
     turn_force_relay: bool = True
     # r2: enforce TLS/WSS signaling in production (blueprint §7 Phase 2)
     require_wss_in_prod: bool = False
+    # r4: stronger device identity & ban-evasion hardening (blueprint §2/§4/§6)
+    device_challenge_ttl_seconds: int = 120
+    device_signal_hmac_key: str = ""  # empty -> derived from app_jwt_secret
+    device_require_attestation: bool = False
+    network_flagged_subnet_reputation_cap: int = 40
+    network_subnet_risk_ban_hours: int = 24
+    network_flagged_subnet_burst_minutes: int = 60
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -138,4 +145,21 @@ class Settings:
             in ("1", "true", "yes"),
             require_wss_in_prod=os.environ.get("REQUIRE_WSS_IN_PROD", "false").lower()
             in ("1", "true", "yes"),
+            device_challenge_ttl_seconds=int(
+                os.environ.get("DEVICE_CHALLENGE_TTL_SECONDS", "120")
+            ),
+            device_signal_hmac_key=os.environ.get("DEVICE_SIGNAL_HMAC_KEY", ""),
+            device_require_attestation=os.environ.get(
+                "DEVICE_REQUIRE_ATTESTATION", "false"
+            ).lower()
+            in ("1", "true", "yes"),
+            network_flagged_subnet_reputation_cap=int(
+                os.environ.get("NETWORK_FLAGGED_SUBNET_REPUTATION_CAP", "40")
+            ),
+            network_subnet_risk_ban_hours=int(
+                os.environ.get("NETWORK_SUBNET_RISK_BAN_HOURS", "24")
+            ),
+            network_flagged_subnet_burst_minutes=int(
+                os.environ.get("NETWORK_FLAGGED_SUBNET_BURST_MINUTES", "60")
+            ),
         )

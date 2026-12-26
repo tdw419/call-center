@@ -1,4 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import ipaddress
 from typing import Literal
 from uuid import UUID
 
@@ -50,3 +53,26 @@ def require_admin(
     expected = request.app.state.settings.admin_api_key
     if x_admin_api_key != expected:
         raise HTTPException(403, "Invalid admin API key")
+
+
+# ---------------------------------------------------------------------------
+# r4 (Blueprint §2/§4/§6): stronger device identity — privacy-preserving
+# hashed network/device signals. Only salted/HMAC hashes of IPs, subnets and
+# fingerprints are ever stored or looked up (GDPR/CCPA minimization).
+# ---------------------------------------------------------------------------
+
+def hmac_signal(hmac_key: bytes, value: str) -> bytes:
+    """Keyed HMAC-SHA256 of a network/device signal value. Never store plaintext."""
+    return hmac.new(hmac_key, value.encode("utf-8"), hashlib.sha256).digest()
+
+
+def subnet_of_ip(ip: str) -> str:
+    """Coarse network bucket for an IP: /24 for IPv4, /64 for IPv6.
+
+    Deliberately coarse: CGNAT/mobile pools collapse into one bucket so the
+    risk signal can degrade trust without poisoning individual users.
+    """
+    addr = ipaddress.ip_address(ip)
+    prefix = 24 if addr.version == 4 else 64
+    net = ipaddress.ip_network((addr, prefix), strict=False)
+    return str(net.network_address) + "/" + str(net.prefixlen)

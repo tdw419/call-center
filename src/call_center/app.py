@@ -2,7 +2,7 @@ import asyncio
 import base64
 import binascii
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -16,8 +16,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from call_center.auth import ActorClaims, get_actor, issue_actor_jwt, require_admin
+from call_center.auth import (
+    ActorClaims,
+    get_actor,
+    hmac_signal,
+    issue_actor_jwt,
+    require_admin,
+    subnet_of_ip,
+)
 from call_center.config import Settings
+from call_center.ed25519 import ed25519_verify
 from call_center.livekit_client import (
     LiveKitGateway,
     mint_ephemeral_turn_credentials,
@@ -48,6 +56,48 @@ def _initial_join_gate(join_gate_mode: str) -> tuple[str, bool]:
     if join_gate_mode == "disabled":
         return "not_required", False
     return "pending", True
+
+
+async def _record_hard_ban_signals(
+    conn: asyncpg.Connection,
+    user_id: UUID,
+    reason: str,
+    subnet_risk_hours: int,
+) -> None:
+    """r4 (blueprint §4): on a hard ban (CSAM / 3-strike), bind the banned
+    user's hashed hardware fingerprint as a PERMANENT hard block and their /24
+    subnet as a time-bounded (non-hard) risk signal, so registering a fresh
+    device_token cannot trivially evade the ban. Only keyed HMAC hashes are
+    stored — never plaintext IPs or fingerprints."""
+    sig = await conn.fetchrow(
+        "SELECT subnet_hash, fingerprint_hash FROM public_user_signals WHERE user_id = $1",
+        user_id,
+    )
+    if sig is None:
+        return
+    if sig["fingerprint_hash"] is not None:
+        await conn.execute(
+            """
+            INSERT INTO network_bans
+                (signal_kind, signal_hash, hard_block, reason, source_user_id, expires_at)
+            VALUES ('fingerprint', $1, TRUE, $2, $3, NULL)
+            """,
+            sig["fingerprint_hash"],
+            reason,
+            user_id,
+        )
+    if sig["subnet_hash"] is not None:
+        await conn.execute(
+            """
+            INSERT INTO network_bans
+                (signal_kind, signal_hash, hard_block, reason, source_user_id, expires_at)
+            VALUES ('subnet', $1, FALSE, $2, $3, NOW() + make_interval(hours => $4))
+            """,
+            sig["subnet_hash"],
+            reason,
+            user_id,
+            subnet_risk_hours,
+        )
 
 
 async def _background_routing_loop(app: FastAPI) -> None:
@@ -126,23 +176,174 @@ def create_app(
 
     # ---------- 1. Public Random Provisioning & Enqueue ----------
 
+    app.state.device_attestation_hooks = (
+        {}
+    )  # r4: pluggable platform attestation (Play Integrity / App Attest / Turnstile)
+
+    class DeviceChallengeRequest(BaseModel):
+        public_key: str = Field(..., min_length=43, max_length=512)
+        fingerprint: str | None = Field(default=None, max_length=256)
+
+    @app.post("/v1/public/device/challenge")
+    async def device_challenge(body: DeviceChallengeRequest, request: Request):
+        """r4 (§6): issue a short-lived single-use nonce the client keypair
+        signs to prove possession at /v1/public/register (Ed25519)."""
+        try:
+            pk_bytes = base64.b64decode(body.public_key, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(400, "public_key must be base64")
+        if len(pk_bytes) != 32:
+            raise HTTPException(
+                400, "public_key must be a 32-byte Ed25519 public key (base64)"
+            )
+        nonce = secrets.token_bytes(32)
+        expires_at = datetime.now(timezone.utc) + timedelta(
+            seconds=request.app.state.settings.device_challenge_ttl_seconds
+        )
+        async with request.app.state.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO device_challenges (nonce, public_key, fingerprint, expires_at)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id, expires_at
+                """,
+                nonce,
+                body.public_key,
+                body.fingerprint or "",
+                expires_at,
+            )
+        return {
+            "challenge_id": str(row["id"]),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "algorithm": "ed25519",
+            "expires_at": row["expires_at"].isoformat(),
+        }
+
     class PublicRegisterRequest(BaseModel):
         device_token: str = Field(..., min_length=8)
         display_name: str = Field(default="Guest", max_length=64)
         age_verified_18: bool
+        # r4: optional stronger identity material
+        fingerprint: str | None = Field(default=None, max_length=256)
+        public_key: str | None = Field(default=None, max_length=512)
+        challenge_id: str | None = Field(default=None, max_length=64)
+        signature: str | None = Field(default=None, max_length=512)
+        attestation_provider: str | None = Field(default=None, max_length=64)
+        attestation_token: str | None = Field(default=None, max_length=4096)
 
     @app.post("/v1/public/register")
     async def public_register(body: PublicRegisterRequest, request: Request):
         if not body.age_verified_18:
             raise HTTPException(403, "Must confirm age 18+ for Public Random Chat")
 
+        cfg = request.app.state.settings
+        hmac_key = (cfg.device_signal_hmac_key or cfg.app_jwt_secret).encode()
+
+        # --- r4: verify identity proof BEFORE touching public_users ----------
+        attestation_level = "legacy_token"
+        if body.challenge_id or body.signature or body.public_key:
+            if not (body.challenge_id and body.signature and body.public_key):
+                raise HTTPException(
+                    400, "Incomplete keypair proof-of-possession material"
+                )
+            try:
+                challenge_uuid = UUID(body.challenge_id)
+                pk_bytes = base64.b64decode(body.public_key, validate=True)
+                sig_bytes = base64.b64decode(body.signature, validate=True)
+            except (ValueError, binascii.Error):
+                raise HTTPException(
+                    400, "Malformed keypair proof-of-possession material"
+                )
+            if len(pk_bytes) != 32:
+                raise HTTPException(
+                    400, "public_key must be a 32-byte Ed25519 public key"
+                )
+            async with request.app.state.pool.acquire() as conn:
+                challenge = await conn.fetchrow(
+                    "SELECT nonce, public_key FROM device_challenges WHERE id = $1",
+                    challenge_uuid,
+                )
+                if challenge is None or challenge["public_key"] != body.public_key:
+                    raise HTTPException(
+                        403, "Device challenge not found for this key"
+                    )
+                if not ed25519_verify(bytes(challenge["nonce"]), pk_bytes, sig_bytes):
+                    raise HTTPException(
+                        403, "Device challenge signature verification failed"
+                    )
+                # Single-use: consume atomically only if unexpired and unused
+                marked = await conn.execute(
+                    """
+                    UPDATE device_challenges SET consumed_at = NOW()
+                    WHERE id = $1 AND consumed_at IS NULL AND expires_at > NOW()
+                    """,
+                    challenge_uuid,
+                )
+                if marked != "UPDATE 1":
+                    raise HTTPException(
+                        403, "Device challenge is expired or already used"
+                    )
+            attestation_level = "keypair_pop"
+        elif body.attestation_provider:
+            hook = request.app.state.device_attestation_hooks.get(
+                body.attestation_provider
+            )
+            if hook is None:
+                raise HTTPException(400, "Unsupported attestation provider")
+            if not body.attestation_token or not hook(body.attestation_token):
+                raise HTTPException(403, "Platform attestation rejected")
+            attestation_level = "platform_attested"
+        if cfg.device_require_attestation and attestation_level == "legacy_token":
+            raise HTTPException(403, "Device attestation required by policy")
+
         device_hash = hashlib.sha256(body.device_token.encode()).digest()
+        client_ip = request.client.host if request.client else ""
+        subnet_hash = hmac_signal(hmac_key, subnet_of_ip(client_ip) if client_ip else "")
+        fingerprint_hash = (
+            hmac_signal(hmac_key, body.fingerprint) if body.fingerprint else None
+        )
+
         async with request.app.state.pool.acquire() as conn:
             public_tenant_id = await conn.fetchval(
                 "SELECT id FROM tenants WHERE tenant_type = 'public_pool' LIMIT 1"
             )
             if not public_tenant_id:
                 raise HTTPException(503, "Public random pool is not configured")
+
+            # r4: cross-signal ban-evasion checks on hashed signals.
+            # Exact banned fingerprint -> hard 403. Flagged subnet -> degraded
+            # trust (time-bounded risk signal, auto-expires).
+            flagged_subnet = False
+            if fingerprint_hash is not None:
+                fp_ban = await conn.fetchval(
+                    """
+                    SELECT 1 FROM network_bans
+                    WHERE signal_kind = 'fingerprint' AND signal_hash = $1
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    LIMIT 1
+                    """,
+                    fingerprint_hash,
+                )
+                if fp_ban:
+                    raise HTTPException(
+                        403, "Device fingerprint is banned from Public Random Chat"
+                    )
+            subnet_ban = await conn.fetchrow(
+                """
+                SELECT hard_block FROM network_bans
+                WHERE signal_kind = 'subnet' AND signal_hash = $1
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                ORDER BY hard_block DESC
+                LIMIT 1
+                """,
+                subnet_hash,
+            )
+            if subnet_ban is not None:
+                if subnet_ban["hard_block"]:
+                    raise HTTPException(
+                        403, "Network is banned from Public Random Chat"
+                    )
+                flagged_subnet = True
 
             user = await conn.fetchrow(
                 """
@@ -160,8 +361,42 @@ def create_app(
                 body.display_name,
             )
 
-        if user["banned_at"] is not None:
-            raise HTTPException(403, "Device is banned from Public Random Chat")
+            if user["banned_at"] is not None:
+                raise HTTPException(403, "Device is banned from Public Random Chat")
+
+            # r4: record hashed network + fingerprint signals (HMAC only)
+            await conn.execute(
+                """
+                INSERT INTO public_user_signals
+                    (user_id, subnet_hash, fingerprint_hash, attestation_level, flagged_subnet)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    subnet_hash = EXCLUDED.subnet_hash,
+                    fingerprint_hash = EXCLUDED.fingerprint_hash,
+                    attestation_level = EXCLUDED.attestation_level,
+                    flagged_subnet = EXCLUDED.flagged_subnet,
+                    updated_at = NOW()
+                """,
+                user["id"],
+                subnet_hash,
+                fingerprint_hash,
+                attestation_level,
+                flagged_subnet,
+            )
+
+            reputation_score = user["reputation_score"]
+            if flagged_subnet:
+                # Trust downgrade: cap initial reputation below the trusted
+                # threshold so periodic moderation starts at low-trust cadence.
+                reputation_score = await conn.fetchval(
+                    """
+                    UPDATE public_users SET reputation_score = LEAST(reputation_score, $1)
+                    WHERE id = $2
+                    RETURNING reputation_score
+                    """,
+                    cfg.network_flagged_subnet_reputation_cap,
+                    user["id"],
+                )
 
         token = issue_actor_jwt(
             ActorClaims(
@@ -175,7 +410,9 @@ def create_app(
         return {
             "user_id": str(user["id"]),
             "tenant_id": str(public_tenant_id),
-            "reputation_score": user["reputation_score"],
+            "reputation_score": reputation_score,
+            "attestation_level": attestation_level,
+            "trust_capped": flagged_subnet,
             "access_token": token,
         }
 
@@ -263,6 +500,36 @@ def create_app(
                 join_gate_status,
                 peer_blurred,
             )
+
+            # r4 (§2/§4): active subnet risk signal on the caller's /24 forces
+            # burst moderation cadence for the new session. The signal
+            # auto-expires with the network_bans row, so CGNAT pools are only
+            # degraded for the risk window, not permanently.
+            if await conn.fetchval(
+                """
+                SELECT 1
+                FROM public_user_signals s
+                JOIN network_bans b
+                  ON b.signal_kind = 'subnet' AND b.signal_hash = s.subnet_hash
+                WHERE s.user_id = $1
+                  AND (b.hard_block OR b.expires_at > NOW())
+                LIMIT 1
+                """,
+                actor.user_id,
+            ):
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET moderation_burst_until = GREATEST(
+                            COALESCE(moderation_burst_until, NOW()),
+                            NOW() + make_interval(mins => $1)
+                        )
+                    WHERE tenant_id = $2 AND id = $3
+                    """,
+                    request.app.state.settings.network_flagged_subnet_burst_minutes,
+                    q["tenant_id"],
+                    session["id"],
+                )
 
         session_jwt = issue_actor_jwt(
             ActorClaims(
@@ -1335,16 +1602,26 @@ def create_app(
                     enforcement_action = "permanent_ban_csam"
                     retention_days = 90
                     if s["requester_id"]:
-                        await conn.execute(
+                        banned_row = await conn.fetchrow(
                             """
                             UPDATE public_users
                             SET strike_count = strike_count + 3,
                                 reputation_score = 0,
                                 banned_at = COALESCE(banned_at, NOW())
                             WHERE id = $1
+                            RETURNING banned_at
                             """,
                             s["requester_id"],
                         )
+                        # r4 (§4): hard ban -> bind hashed fingerprint (permanent)
+                        # and /24 subnet (time-bounded risk) evasion signals.
+                        if banned_row["banned_at"] is not None:
+                            await _record_hard_ban_signals(
+                                conn,
+                                s["requester_id"],
+                                "csam_hash_match",
+                                request.app.state.settings.network_subnet_risk_ban_hours,
+                            )
                 else:
                     incident_type = (
                         "violence_violation"
@@ -1356,7 +1633,7 @@ def create_app(
                     enforcement_action = "strike_and_cooldown"
                     retention_days = 30
                     if s["requester_id"]:
-                        await conn.execute(
+                        strike_row = await conn.fetchrow(
                             """
                             UPDATE public_users
                             SET strike_count = strike_count + 1,
@@ -1364,9 +1641,18 @@ def create_app(
                                 cooldown_until = NOW() + INTERVAL '30 minutes',
                                 banned_at = CASE WHEN strike_count + 1 >= 3 THEN NOW() ELSE banned_at END
                             WHERE id = $1
+                            RETURNING banned_at
                             """,
                             s["requester_id"],
                         )
+                        # r4 (§4): 3-strike hard ban -> evasion risk signals
+                        if strike_row["banned_at"] is not None:
+                            await _record_hard_ban_signals(
+                                conn,
+                                s["requester_id"],
+                                "3_strike_ban",
+                                request.app.state.settings.network_subnet_risk_ban_hours,
+                            )
 
                 incident_id = await conn.fetchval(
                     """
@@ -2101,7 +2387,7 @@ def create_app(
                             s["peer_session_id"],
                         )
                 if inc["user_id"]:
-                    await conn.execute(
+                    strike3_row = await conn.fetchrow(
                         """
                         UPDATE public_users
                         SET strike_count = strike_count + 1,
@@ -2109,9 +2395,18 @@ def create_app(
                             cooldown_until = NOW() + INTERVAL '30 minutes',
                             banned_at = CASE WHEN strike_count + 1 >= 3 THEN NOW() ELSE banned_at END
                         WHERE id = $1
+                        RETURNING banned_at
                         """,
                         inc["user_id"],
                     )
+                    # r4 (§4): 3-strike hard ban -> evasion risk signals
+                    if strike3_row["banned_at"] is not None:
+                        await _record_hard_ban_signals(
+                            conn,
+                            inc["user_id"],
+                            "3_strike_ban",
+                            request.app.state.settings.network_subnet_risk_ban_hours,
+                        )
 
         if room_to_delete:
             try:
