@@ -1,0 +1,5 @@
+{"actor": "operator", "rung_registered": {"rung": "r1", "difficulty": "medium"}, "ts": "2026-12-26T20:34:38.154396+00:00"}
+{"actor": "operator", "rung_registered": {"rung": "r2", "difficulty": "medium"}, "ts": "2026-12-26T20:34:38.198705+00:00"}
+{"actor": "operator", "rung_registered": {"rung": "r3", "difficulty": "medium"}, "ts": "2026-12-26T20:34:38.241155+00:00"}
+{"actor": "operator", "rung_registered": {"rung": "r4", "difficulty": "medium"}, "ts": "2026-12-26T20:34:38.284227+00:00"}
+{"actor": "operator", "rung_registered": {"rung": "r5", "difficulty": "mechanical"}, "ts": "2026-12-26T20:34:38.327172+00:00"}

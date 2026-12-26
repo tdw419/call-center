@@ -1,0 +1,114 @@
+{
+  "lane": "phase2",
+  "charter": "docs/New Video Chat System Architecture.md",
+  "created": "2026-12-26T20:33:19.815571+00:00",
+  "repo_head_at_lane_creation": "ac5517a76047",
+  "rungs": {
+    "r1": {
+      "status": "OPEN",
+      "title": "Server-side periodic and adaptive frame moderation",
+      "ticket": ".factory/tickets/r1_periodic_moderation.md",
+      "receipt": ".factory/receipts/r1_periodic_moderation.md",
+      "claimed_by": null,
+      "opened": "2026-12-26T20:34:38.152288+00:00",
+      "claimed_at": null,
+      "landed_at": null,
+      "commit": null,
+      "files": [
+        "migrations/004_periodic_moderation.sql",
+        "src/call_center/moderation.py",
+        "src/call_center/app.py",
+        "src/call_center/config.py",
+        "tests/test_end_to_end.py"
+      ],
+      "difficulty": "medium"
+    },
+    "r2": {
+      "status": "OPEN",
+      "title": "TURN over TCP/TLS 443 config, ephemeral ICE credentials, and DTLS fingerprint check",
+      "ticket": ".factory/tickets/r2_turn_tls_443.md",
+      "receipt": ".factory/receipts/r2_turn_tls_443.md",
+      "claimed_by": null,
+      "opened": "2026-12-26T20:34:38.197304+00:00",
+      "claimed_at": null,
+      "landed_at": null,
+      "commit": null,
+      "files": [
+        "livekit.yaml",
+        "docker-compose.yml",
+        ".env.example",
+        "src/call_center/config.py",
+        "src/call_center/livekit_client.py",
+        "src/call_center/app.py",
+        "tests/test_end_to_end.py"
+      ],
+      "difficulty": "medium"
+    },
+    "r3": {
+      "status": "OPEN",
+      "title": "Multi-signal virtual camera and video-injection defenses",
+      "ticket": ".factory/tickets/r3_virtual_cam_defenses.md",
+      "receipt": ".factory/receipts/r3_virtual_cam_defenses.md",
+      "claimed_by": null,
+      "opened": "2026-12-26T20:34:38.238936+00:00",
+      "claimed_at": null,
+      "landed_at": null,
+      "commit": null,
+      "files": [
+        "migrations/005_virtual_cam_signals.sql",
+        "src/call_center/moderation.py",
+        "src/call_center/app.py",
+        "tests/test_end_to_end.py"
+      ],
+      "difficulty": "medium"
+    },
+    "r4": {
+      "status": "OPEN",
+      "title": "Stronger device identity and ban-evasion hardening",
+      "ticket": ".factory/tickets/r4_strong_device_identity.md",
+      "receipt": ".factory/receipts/r4_strong_device_identity.md",
+      "claimed_by": null,
+      "opened": "2026-12-26T20:34:38.283143+00:00",
+      "claimed_at": null,
+      "landed_at": null,
+      "commit": null,
+      "files": [
+        "migrations/006_strong_device_identity.sql",
+        "src/call_center/auth.py",
+        "src/call_center/app.py",
+        "tests/test_end_to_end.py"
+      ],
+      "difficulty": "medium"
+    },
+    "r5": {
+      "status": "OPEN",
+      "title": "WebRTC and matchmaking SLO observability",
+      "ticket": ".factory/tickets/r5_webrtc_observability.md",
+      "receipt": ".factory/receipts/r5_webrtc_observability.md",
+      "claimed_by": null,
+      "opened": "2026-12-26T20:34:38.325452+00:00",
+      "claimed_at": null,
+      "landed_at": null,
+      "commit": null,
+      "files": [
+        "migrations/007_webrtc_observability.sql",
+        "src/call_center/app.py",
+        "tests/test_end_to_end.py"
+      ],
+      "difficulty": "mechanical"
+    }
+  },
+  "infra_notes": [],
+  "rules": [
+    "one ticket at a time; claim by setting claimed_by + updating queue_state.json in the same commit as the work",
+    "RED-first gates: the negative leg must be shown RED before the fix is trusted",
+    "receipt per ticket; the receipt states what PASS does NOT prove; every command fence outside the repository root begins with an explicit `cd <path>`",
+    "dependency pins frozen unless a ticket explicitly upgrades them with a receipt",
+    "PRE-EXISTING FAILURES: isolate and enumerate them in a dedicated, named baseline before evaluating new gates; exclude each by name so every gate measures only this rung's changes",
+    "WAKE DISCIPLINE: every tick ENDS with a commit, even a decisions-only one (append an infra_notes line if nothing else landed) — a tick that commits nothing leaves the digest unchanged, the next tick is silently suppressed, and the lane dies at its first idle tick",
+    "PACKAGE INSTALLS (operator pre-approval): on a measured missing-dependency wall, record an ASK entry (exact packages + measured reason) in the same commit and proceed — additive installs only, nothing touching repo/git state; non-additive or uncertain needs: record the ask and end the tick",
+    "COMMIT PER SUB-STEP: commit each finished sub-step as it completes (work + queue/log updates together) so any cap or stall loses at most the current sub-step; keep the tree clean between logical units",
+    "GATE TIMEOUTS: every gate command runs under an explicit timeout below the scheduler's kill threshold; a suite that genuinely needs longer runs backgrounded with a polled log file",
+    "COMMIT SCOPE: enumerate exact paths per commit; stage strictly by explicit filename; out-of-scope dirty files only in a separate commit naming provenance"
+  ]
+}
