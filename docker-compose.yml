@@ -21,6 +21,8 @@ services:
     ports:
       - "7880:7880"
       - "7881:7881"
+      # r2: TURN over TCP/TLS 443 (TLS terminated at the edge in front of LiveKit)
+      - "443:443"
       - "50000-50100:50000-50100/udp"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
@@ -40,6 +42,13 @@ services:
       LIVEKIT_URL: http://livekit:7880
       LIVEKIT_API_KEY: devkey
       LIVEKIT_API_SECRET: devsecret_must_be_at_least_32_characters_long
+      # r2: TURN over TCP/TLS 443 — ephemeral coturn-REST credentials
+      TURN_DOMAIN: ${TURN_DOMAIN:-}
+      TURN_TLS_PORT: "443"
+      TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:-}
+      TURN_CREDENTIAL_TTL_SECONDS: "300"
+      TURN_FORCE_RELAY: "true"
+      REQUIRE_WSS_IN_PROD: "false"
       S3_RECORDING_BUCKET: call-center-recordings-dev
       RUN_BACKGROUND_WORKER: "true"
     ports:

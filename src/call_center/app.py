@@ -18,7 +18,11 @@ from pydantic import BaseModel, Field
 
 from call_center.auth import ActorClaims, get_actor, issue_actor_jwt, require_admin
 from call_center.config import Settings
-from call_center.livekit_client import LiveKitGateway
+from call_center.livekit_client import (
+    LiveKitGateway,
+    mint_ephemeral_turn_credentials,
+    verify_signaling_url,
+)
 from call_center.moderation import (
     ALLOWED_FRAME_CONTENT_TYPES,
     ModerationGateway,
@@ -68,6 +72,8 @@ def create_app(
     moderation_gateway: ModerationGateway | None = None,
 ) -> FastAPI:
     cfg = settings or Settings.from_env()
+    if cfg.require_wss_in_prod:
+        verify_signaling_url(cfg.livekit_url)  # raises ValueError on non-TLS signaling
     lk_gw = livekit_gateway or LiveKitGateway(
         cfg.livekit_url, cfg.livekit_api_key, cfg.livekit_api_secret
     )
@@ -904,7 +910,7 @@ def create_app(
                 can_publish_sources=["microphone", "camera", "screen_share"],
             )
 
-        return {
+        response: dict[str, Any] = {
             "livekit_url": request.app.state.settings.livekit_url,
             "room_name": s["room_name"],
             "token": lk_jwt,
@@ -913,6 +919,29 @@ def create_app(
             "join_gate_status": s["join_gate_status"],
             "peer_blurred": s["peer_blurred"],
         }
+
+        # r2 (blueprint §7 Phase 1): when TURN over TLS 443 is configured, hand
+        # every joiner short-lived coturn-REST ephemeral ICE credentials so
+        # restrictive NATs can always relay. Shared secret stays server-side.
+        cfg = request.app.state.settings
+        if cfg.turn_domain and cfg.turn_shared_secret:
+            turn_creds = mint_ephemeral_turn_credentials(
+                shared_secret=cfg.turn_shared_secret,
+                domain=cfg.turn_domain,
+                ttl_seconds=cfg.turn_credential_ttl_seconds,
+                tls_port=cfg.turn_tls_port,
+            )
+            ice: dict[str, Any] = {
+                "urls": turn_creds["urls"],
+                "username": turn_creds["username"],
+                "credential": turn_creds["credential"],
+            }
+            # Relay-only policy for public stranger pools so peer IPs never leak.
+            if cfg.turn_force_relay:
+                ice["ice_transport_policy"] = "relay"
+            response["ice_servers"] = [ice]
+
+        return response
 
     # ---------- 6b. Pre-Match / Blur-Overlay Join Gate (Blueprint §4 & §7 Phase 1) ----------
 

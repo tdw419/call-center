@@ -12,3 +12,12 @@ webhook:
     - http://api:8000/v1/webhooks/livekit
 logging:
   level: info
+# r2 (blueprint §7 Phase 1): TURN over TCP/TLS 443 for restrictive-NAT clients.
+# external_tls: true keeps local dev working with no Let's Encrypt certs on
+# disk — TLS is terminated by the edge (Caddy/nginx/ALB) in front of LiveKit.
+# In production set `domain` to the real regional TURN domain.
+turn:
+  enabled: true
+  domain: turn.example.com
+  tls_port: 443
+  external_tls: true

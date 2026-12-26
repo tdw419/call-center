@@ -32,6 +32,14 @@ class Settings:
     moderation_burst_cadence_seconds: int = 1
     moderation_burst_window_seconds: int = 60
     join_gate_max_frame_bytes: int = 2 * 1024 * 1024
+    # r2: TURN over TCP/TLS 443 (blueprint §7 Phase 1)
+    turn_domain: str = ""
+    turn_tls_port: int = 443
+    turn_shared_secret: str = ""
+    turn_credential_ttl_seconds: int = 300
+    turn_force_relay: bool = True
+    # r2: enforce TLS/WSS signaling in production (blueprint §7 Phase 2)
+    require_wss_in_prod: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -111,4 +119,14 @@ class Settings:
             join_gate_max_frame_bytes=int(
                 os.environ.get("JOIN_GATE_MAX_FRAME_BYTES", str(2 * 1024 * 1024))
             ),
+            turn_domain=os.environ.get("TURN_DOMAIN", ""),
+            turn_tls_port=int(os.environ.get("TURN_TLS_PORT", "443")),
+            turn_shared_secret=os.environ.get("TURN_SHARED_SECRET", ""),
+            turn_credential_ttl_seconds=int(
+                os.environ.get("TURN_CREDENTIAL_TTL_SECONDS", "300")
+            ),
+            turn_force_relay=os.environ.get("TURN_FORCE_RELAY", "true").lower()
+            in ("1", "true", "yes"),
+            require_wss_in_prod=os.environ.get("REQUIRE_WSS_IN_PROD", "false").lower()
+            in ("1", "true", "yes"),
         )
