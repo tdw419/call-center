@@ -18,6 +18,7 @@ import base64
 from dataclasses import dataclass, field
 import hashlib
 import io
+import re
 import struct
 import time
 from typing import Any, Literal, Protocol
@@ -60,6 +61,15 @@ class FrameAssessment:
     raw_summary: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class CameraProbeAssessment:
+    """Multi-signal virtual-camera spoofing risk assessment (Blueprint §4)."""
+
+    risk_score: int
+    signals: list[dict[str, Any]]
+    burst_recommended: bool
+
+
 class FrameClassifier(Protocol):
     provider_name: str
 
@@ -76,6 +86,223 @@ def u64_to_i64(val: int) -> int:
 def phash_hamming_distance(a: int, b: int) -> int:
     """Hamming distance between two signed or unsigned 64-bit hashes."""
     return ((a ^ b) & ((1 << 64) - 1)).bit_count()
+
+
+# r3 (Blueprint §4): multi-signal virtual camera & video-injection defenses.
+#
+# Device labels are treated strictly as a WEAK signal (browser extensions and
+# virtual-camera drivers spoof MediaDeviceInfo.label trivially); a spoofing
+# verdict always requires >=3 independent signal families:
+#   1. device-list coherence (enumerated inputs vs UA platform expectations)
+#   2. input-capability coherence (touch / platform consistency)
+#   3. constraint-response probe analysis (applied vs requested, latency)
+#   4. known virtual-cam label heuristics (weak, additive only)
+
+_MOBILE_UA_RE = re.compile(
+    r"android|iphone|ipad|ipod|windows phone|mobile|webos", re.IGNORECASE
+)
+
+# Known virtual-cam label substrings — WEAK signal only, never sufficient alone.
+_VIRTUAL_CAM_LABEL_RE = re.compile(
+    r"obs|virtual|v4l2loopback|xsplit|manycam|droidcam|e2esoft|snap camera"
+    r"|iriun|epoccam|camtwist",
+    re.IGNORECASE,
+)
+
+_PROBE_MISMATCH_RELATIVE_DELTA = 0.60
+_PROBE_TIMEOUT_MS = 15_000
+_PROBE_ZERO_VARIANCE_RATIO = 0.01
+
+
+def analyze_camera_telemetry(
+    *,
+    user_agent: str,
+    video_input_count: int,
+    audio_input_count: int = 0,
+    device_labels: list[str] | None = None,
+    has_touch: bool | None = None,
+    platform: str = "",
+    constraint_probe: dict[str, Any] | None = None,
+    spoof_burst_threshold: int = 50,
+) -> CameraProbeAssessment:
+    """Score virtual-camera spoofing risk from client media-capability telemetry.
+
+    Weighted additive signals capped at 100; ``burst_recommended`` is true only
+    when the cumulative score crosses ``spoof_burst_threshold`` so a single
+    weak signal (e.g. a spoofed label) raises risk without escalating cadence.
+    """
+    signals: list[dict[str, Any]] = []
+    labels = [str(lbl) for lbl in (device_labels or [])]
+    is_mobile_ua = bool(_MOBILE_UA_RE.search(user_agent or ""))
+
+    # Signal family 1: device-list coherence vs UA platform expectations
+    if video_input_count <= 0:
+        signals.append(
+            {
+                "signal": "empty_device_list",
+                "weight": 35,
+                "detail": "no enumerated video inputs (headless or virtualized)",
+            }
+        )
+        if is_mobile_ua:
+            # A phone / tablet reporting zero cameras is a strong spoof marker.
+            signals.append(
+                {
+                    "signal": "mobile_ua_zero_cameras",
+                    "weight": 25,
+                    "detail": "mobile UA but zero video input devices",
+                }
+            )
+
+    # Signal family 2: input-capability coherence (touch vs platform)
+    if is_mobile_ua and has_touch is False:
+        signals.append(
+            {
+                "signal": "touch_coherence_mismatch",
+                "weight": 20,
+                "detail": "mobile UA without touch input capability",
+            }
+        )
+
+    # Signal family 3: constraint-response probe analysis
+    if constraint_probe is not None:
+        response_ms = constraint_probe.get("response_ms")
+        if response_ms is None or response_ms <= 0:
+            signals.append(
+                {
+                    "signal": "probe_nonresponsive",
+                    "weight": 25,
+                    "detail": "constraint probe returned no measurable latency",
+                }
+            )
+        elif response_ms > _PROBE_TIMEOUT_MS:
+            signals.append(
+                {
+                    "signal": "probe_timeout",
+                    "weight": 15,
+                    "detail": f"constraint probe latency {response_ms}ms exceeds limit",
+                }
+            )
+
+        history = constraint_probe.get("response_ms_history")
+        if isinstance(history, list) and len(history) >= 3:
+            vals = [float(v) for v in history if isinstance(v, (int, float))]
+            if len(vals) >= 3:
+                mean = sum(vals) / len(vals)
+                spread = max(vals) - min(vals)
+                if mean > 0 and (spread / mean) < _PROBE_ZERO_VARIANCE_RATIO:
+                    # Real capture hardware always shows timing jitter; a
+                    # perfectly constant probe latency indicates emulation.
+                    signals.append(
+                        {
+                            "signal": "probe_latency_zero_variance",
+                            "weight": 15,
+                            "detail": "constraint probe latency suspiciously constant",
+                        }
+                    )
+
+        requested = constraint_probe.get("requested") or {}
+        applied = constraint_probe.get("applied") or {}
+        for dim in ("width", "height", "fps"):
+            req_val = requested.get(dim)
+            app_val = applied.get(dim)
+            if (
+                isinstance(req_val, (int, float))
+                and isinstance(app_val, (int, float))
+                and req_val > 0
+            ):
+                if abs(app_val - req_val) / req_val > _PROBE_MISMATCH_RELATIVE_DELTA:
+                    signals.append(
+                        {
+                            "signal": "probe_constraint_mismatch",
+                            "weight": 20,
+                            "detail": f"applied {dim} {app_val} deviates from requested {req_val}",
+                        }
+                    )
+                    break
+
+    # Signal family 4: known virtual-cam labels — WEAK, additive only
+    virtual_labels = sorted(
+        {lbl for lbl in labels if _VIRTUAL_CAM_LABEL_RE.search(lbl)}
+    )
+    if virtual_labels:
+        signals.append(
+            {
+                "signal": "virtual_cam_label",
+                "weight": 10,
+                "detail": f"virtual-cam label heuristic matched: {virtual_labels}",
+            }
+        )
+
+    risk_score = min(sum(int(s["weight"]) for s in signals), 100)
+    return CameraProbeAssessment(
+        risk_score=risk_score,
+        signals=signals,
+        burst_recommended=risk_score >= spoof_burst_threshold,
+    )
+
+
+def analyze_phash_sequence(
+    phashes: list[int],
+    *,
+    static_hamming_threshold: int = 2,
+    static_min_samples: int = 3,
+    loop_max_period: int = 4,
+    loop_min_repeats: int = 2,
+) -> dict[str, Any] | None:
+    """Detect static-frame injection or short looping-frame replay (Blueprint §4).
+
+    Inspects the recent per-session ``moderation_checks.frame_phash`` sequence:
+    returns ``{"detection": "static_frames", ...}`` when the last
+    ``static_min_samples`` frames are all mutually within
+    ``static_hamming_threshold`` Hamming distance, or
+    ``{"detection": "looping_frames", "period": p, ...}`` when the tail repeats
+    with period 2..loop_max_period for at least ``loop_min_repeats`` cycles of
+    genuinely distinct frames. Returns None for live, varied video.
+    """
+    n = len(phashes)
+    if n == 0:
+        return None
+
+    # Static injection: the most recent samples are all near-identical frames.
+    if n >= static_min_samples:
+        tail = phashes[-static_min_samples:]
+        if all(
+            phash_hamming_distance(tail[i], tail[j]) <= static_hamming_threshold
+            for i in range(len(tail))
+            for j in range(i + 1, len(tail))
+        ):
+            return {
+                "detection": "static_frames",
+                "period": 0,
+                "samples": static_min_samples,
+            }
+
+    # Looping replay: tail repeats with a short period of distinct frames.
+    for period in range(2, loop_max_period + 1):
+        need = period * loop_min_repeats
+        if n < need:
+            break
+        tail = phashes[-need:]
+        if all(
+            phash_hamming_distance(tail[i], tail[i - period])
+            <= static_hamming_threshold
+            for i in range(period, need)
+        ):
+            frames = tail[-period:]
+            # Require genuinely distinct frames, else it is a static run.
+            if any(
+                phash_hamming_distance(frames[i], frames[j])
+                > static_hamming_threshold
+                for i in range(period)
+                for j in range(i + 1, period)
+            ):
+                return {
+                    "detection": "looping_frames",
+                    "period": period,
+                    "samples": need,
+                }
+    return None
 
 
 def compute_moderation_cadence_seconds(

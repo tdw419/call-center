@@ -2023,7 +2023,7 @@ async def test_r3_abab_looping_frame_detection_red(mod_env):
     assert phash_hamming_distance(phash_a, phash_b) > 2
 
     detections = []
-    for pattern in ("gradient_a", "gradient_b", "gradient_a", "gradient_b"):
+    for pattern in ("gradient_a", "gradient_b", "gradient_a", "gradient_b", "gradient_a"):
         resp = await client.post(
             f"/v1/admin/sessions/{enq['session_id']}/moderation/sample",
             headers=ADMIN_HEADERS,
@@ -2038,6 +2038,8 @@ async def test_r3_abab_looping_frame_detection_red(mod_env):
         assert body["decision"] == "pass"
         detections.append(body.get("spoof", {}).get("detection"))
     assert detections[-1] == "looping_frames", detections
+    # Repeated detections accrue risk across the burst threshold (25 x 2 = 50)
+    assert detections[-2] == "looping_frames", detections
 
     conn = await asyncpg.connect(TEST_DB_URL)
     try:

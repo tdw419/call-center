@@ -32,6 +32,9 @@ class Settings:
     moderation_burst_cadence_seconds: int = 1
     moderation_burst_window_seconds: int = 60
     join_gate_max_frame_bytes: int = 2 * 1024 * 1024
+    # r3: multi-signal virtual camera defenses (blueprint §7 Phase 2)
+    moderation_spoof_burst_threshold: int = 50
+    moderation_spoof_risk_penalty: int = 25
     # r2: TURN over TCP/TLS 443 (blueprint §7 Phase 1)
     turn_domain: str = ""
     turn_tls_port: int = 443
@@ -118,6 +121,12 @@ class Settings:
             ),
             join_gate_max_frame_bytes=int(
                 os.environ.get("JOIN_GATE_MAX_FRAME_BYTES", str(2 * 1024 * 1024))
+            ),
+            moderation_spoof_burst_threshold=int(
+                os.environ.get("MODERATION_SPOOF_BURST_THRESHOLD", "50")
+            ),
+            moderation_spoof_risk_penalty=int(
+                os.environ.get("MODERATION_SPOOF_RISK_PENALTY", "25")
             ),
             turn_domain=os.environ.get("TURN_DOMAIN", ""),
             turn_tls_port=int(os.environ.get("TURN_TLS_PORT", "443")),

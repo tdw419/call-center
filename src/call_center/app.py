@@ -26,6 +26,8 @@ from call_center.livekit_client import (
 from call_center.moderation import (
     ALLOWED_FRAME_CONTENT_TYPES,
     ModerationGateway,
+    analyze_camera_telemetry,
+    analyze_phash_sequence,
     build_moderation_gateway,
     compute_frame_phash,
     compute_moderation_cadence_seconds,
@@ -1071,7 +1073,7 @@ def create_app(
                 """
                 SELECT s.id, s.tenant_id, s.queue_id, s.requester_id, s.peer_session_id,
                        s.state, s.room_name, s.video_opt_in, s.video_escalated,
-                       s.join_gate_status, s.peer_blurred,
+                       s.join_gate_status, s.peer_blurred, s.spoof_risk_score,
                        s.moderation_cadence_seconds, s.moderation_burst_until,
                        s.client_flag_count,
                        q.matching_mode, q.initial_mode, q.join_gate_mode
@@ -1111,6 +1113,23 @@ def create_app(
                 assessment.matched_csam_hash_id,
                 json.dumps(assessment.labels),
                 assessment.latency_ms,
+            )
+
+            # r3 (Blueprint §4): server-side static/loop video-injection
+            # detection over the session's recent perceptual frame hashes.
+            recent_phash_rows = await conn.fetch(
+                """
+                SELECT frame_phash FROM moderation_checks
+                WHERE tenant_id = $1 AND session_id = $2
+                  AND frame_phash IS NOT NULL
+                ORDER BY checked_at DESC
+                LIMIT 16
+                """,
+                s["tenant_id"],
+                s["id"],
+            )
+            spoof_detection = analyze_phash_sequence(
+                [r["frame_phash"] for r in recent_phash_rows]
             )
 
             if assessment.decision == "pass":
@@ -1395,6 +1414,73 @@ def create_app(
                     retention_days,
                 )
 
+            # r3 (Blueprint §4): escalate spoof risk on static/loop detection.
+            # Repeated detections accrue risk; crossing the burst threshold
+            # logs a moderation incident. Skipped on reject/csam (session is
+            # already severed above). Runs after the cadence branches so burst
+            # sampling wins over the periodic reschedule.
+            spoof_escalated = False
+            spoof_incident_id: UUID | None = None
+            spoof_score_out = s["spoof_risk_score"]
+            if spoof_detection and assessment.decision in ("pass", "review"):
+                cfg = request.app.state.settings
+                upd = await conn.fetchrow(
+                    """
+                    UPDATE sessions
+                    SET spoof_risk_score = LEAST(spoof_risk_score + $3, 100),
+                        moderation_burst_until = GREATEST(
+                            COALESCE(moderation_burst_until, NOW()),
+                            NOW() + ($4 * INTERVAL '1 second')
+                        ),
+                        moderation_cadence_seconds = $5,
+                        next_moderation_sample_at = NOW() + ($6 * INTERVAL '1 second')
+                    WHERE tenant_id = $1 AND id = $2
+                    RETURNING spoof_risk_score
+                    """,
+                    s["tenant_id"],
+                    s["id"],
+                    cfg.moderation_spoof_risk_penalty,
+                    float(cfg.moderation_burst_window_seconds),
+                    cfg.moderation_burst_cadence_seconds,
+                    float(cfg.moderation_burst_cadence_seconds),
+                )
+                spoof_escalated = True
+                spoof_score_out = upd["spoof_risk_score"]
+                if spoof_score_out >= cfg.moderation_spoof_burst_threshold:
+                    spoof_incident_id = await conn.fetchval(
+                        """
+                        INSERT INTO moderation_incidents (
+                            tenant_id, session_id, check_id, user_id,
+                            incident_type, severity, escalation_status,
+                            evidence_sha256, evidence_metadata, enforcement_action,
+                            retention_expires_at
+                        )
+                        VALUES (
+                            $1, $2, $3, $4,
+                            'virtual_cam_spoof', 'medium', 'pending_human_review',
+                            $5, $6::jsonb, 'burst_moderation',
+                            NOW() + INTERVAL '30 days'
+                        )
+                        RETURNING id
+                        """,
+                        s["tenant_id"],
+                        s["id"],
+                        check_id,
+                        s["requester_id"],
+                        assessment.frame_sha256,
+                        json.dumps(
+                            {
+                                "detection": spoof_detection,
+                                "recent_phash_samples": len(recent_phash_rows),
+                                "provider": assessment.provider,
+                                "ip_address": (
+                                    request.client.host if request.client else None
+                                ),
+                                "user_agent": request.headers.get("user-agent"),
+                            }
+                        ),
+                    )
+
         if room_to_delete:
             try:
                 await request.app.state.livekit.delete_room(room_name=room_to_delete)
@@ -1425,6 +1511,13 @@ def create_app(
             "violence_score": assessment.violence_score,
             "labels": assessment.labels,
             "upgraded_identities": identities_to_upgrade,
+        }
+        payload["spoof"] = {
+            "detection": spoof_detection["detection"] if spoof_detection else None,
+            "period": spoof_detection["period"] if spoof_detection else None,
+            "spoof_risk_score": spoof_score_out,
+            "burst_escalated": spoof_escalated,
+            "incident_id": str(spoof_incident_id) if spoof_incident_id else None,
         }
         if mode == "periodic":
             payload["stage"] = stage
@@ -1596,6 +1689,118 @@ def create_app(
             "cadence_seconds": cfg.moderation_burst_cadence_seconds,
             "stage": "burst_escalated",
             "server_checks_disabled": False,
+        }
+
+    # ---------- 6b-3. Client Camera-Probe Telemetry (Blueprint §4 & §7 Phase 2) ----------
+
+    class CameraTelemetryRequest(BaseModel):
+        user_agent: str = Field(default="", max_length=512)
+        platform: str = Field(default="", max_length=128)
+        video_input_count: int = Field(default=0, ge=0, le=64)
+        audio_input_count: int = Field(default=0, ge=0, le=64)
+        device_labels: list[str] = Field(default_factory=list, max_length=32)
+        has_touch: bool | None = None
+        constraint_probe: dict[str, Any] | None = None
+
+    @app.post("/v1/sessions/{session_id}/camera-telemetry")
+    async def submit_camera_telemetry(
+        session_id: UUID,
+        body: CameraTelemetryRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Ingest client media-capability telemetry and score virtual-camera
+        spoofing risk via device-list/UA coherence + constraint-response probe
+        analysis. Labels are a weak signal only; burst escalation requires the
+        cumulative multi-signal risk to cross the configured threshold."""
+        if actor.role != "caller" or actor.session_id != session_id:
+            raise HTTPException(
+                403, "Only the session caller can submit camera telemetry"
+            )
+        cfg = request.app.state.settings
+        probe = analyze_camera_telemetry(
+            user_agent=body.user_agent,
+            video_input_count=body.video_input_count,
+            audio_input_count=body.audio_input_count,
+            device_labels=body.device_labels,
+            has_touch=body.has_touch,
+            platform=body.platform,
+            constraint_probe=body.constraint_probe,
+            spoof_burst_threshold=cfg.moderation_spoof_burst_threshold,
+        )
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                UPDATE sessions
+                SET spoof_risk_score = GREATEST(spoof_risk_score, $3),
+                    moderation_burst_until = CASE WHEN $4 THEN
+                        GREATEST(
+                            COALESCE(moderation_burst_until, NOW()),
+                            NOW() + ($5 * INTERVAL '1 second')
+                        )
+                    ELSE moderation_burst_until END,
+                    moderation_cadence_seconds = CASE WHEN $4 THEN $6
+                    ELSE moderation_cadence_seconds END,
+                    next_moderation_sample_at = CASE WHEN $4 THEN NOW()
+                    ELSE next_moderation_sample_at END
+                WHERE tenant_id = $1 AND id = $2
+                  AND state IN ('queued', 'matched', 'connecting', 'active')
+                RETURNING id, spoof_risk_score, moderation_burst_until
+                """,
+                actor.tenant_id,
+                session_id,
+                probe.risk_score,
+                probe.burst_recommended,
+                float(cfg.moderation_burst_window_seconds),
+                cfg.moderation_burst_cadence_seconds,
+            )
+            if not row:
+                raise HTTPException(404, "Active session not found")
+
+            await conn.execute(
+                """
+                INSERT INTO camera_probe_signals (
+                    tenant_id, session_id, user_id, user_agent, platform,
+                    video_input_count, audio_input_count, device_labels,
+                    has_touch, constraint_probe, risk_score, signals,
+                    burst_recommended
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::jsonb,
+                        $11, $12::jsonb, $13)
+                """,
+                actor.tenant_id,
+                session_id,
+                actor.user_id,
+                body.user_agent,
+                body.platform,
+                body.video_input_count,
+                body.audio_input_count,
+                json.dumps(body.device_labels),
+                body.has_touch,
+                json.dumps(body.constraint_probe) if body.constraint_probe else None,
+                probe.risk_score,
+                json.dumps(probe.signals),
+                probe.burst_recommended,
+            )
+
+        return {
+            "session_id": str(row["id"]),
+            "risk_score": probe.risk_score,
+            "signals": probe.signals,
+            "spoof_risk_score": row["spoof_risk_score"],
+            "burst_recommended": probe.burst_recommended,
+            "burst_escalated": probe.burst_recommended,
+            "burst_until": (
+                row["moderation_burst_until"].isoformat()
+                if row["moderation_burst_until"]
+                else None
+            ),
+            "cadence_seconds": (
+                cfg.moderation_burst_cadence_seconds
+                if probe.burst_recommended
+                else None
+            ),
         }
 
     class AdminPeriodicSampleRequest(JoinGateRequest):
