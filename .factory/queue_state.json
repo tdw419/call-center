@@ -96,6 +96,25 @@
         "tests/test_end_to_end.py"
       ],
       "difficulty": "mechanical"
+    },
+    "r6": {
+      "status": "OPEN",
+      "title": "Runtime Tier-2 extension layer via harness_first (CapabilityBroker + SubprocessSandbox)",
+      "ticket": ".factory/tickets/r6_harness_first_tier2_extensions.md",
+      "receipt": ".factory/receipts/r6_harness_first_tier2_extensions.md",
+      "claimed_by": null,
+      "opened": "2026-12-26T20:37:53.726614+00:00",
+      "claimed_at": null,
+      "landed_at": null,
+      "commit": null,
+      "files": [
+        "src/call_center/extensions.py",
+        "src/call_center/app.py",
+        "src/call_center/config.py",
+        "plugins/",
+        "tests/test_end_to_end.py"
+      ],
+      "difficulty": "medium"
     }
   },
   "infra_notes": [],
