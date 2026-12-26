@@ -24,13 +24,13 @@
       "difficulty": "medium"
     },
     "r2": {
-      "status": "OPEN",
+      "status": "IN_PROGRESS",
       "title": "TURN over TCP/TLS 443 config, ephemeral ICE credentials, and DTLS fingerprint check",
       "ticket": ".factory/tickets/r2_turn_tls_443.md",
       "receipt": ".factory/receipts/r2_turn_tls_443.md",
-      "claimed_by": null,
+      "claimed_by": "builder-phase2-tick-r2",
       "opened": "2026-12-26T20:34:38.197304+00:00",
-      "claimed_at": null,
+      "claimed_at": "2026-12-26T21:40:53.610259+00:00",
       "landed_at": null,
       "commit": null,
       "files": [
