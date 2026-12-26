@@ -9,3 +9,5 @@
 {"actor": "operator", "rung_updated": {"rung": "r6", "status": "DRAFT"}, "ts": "2026-12-26T22:06:01.969946+00:00"}
 {"actor": "factory-tick", "tick": {"rung": "r3", "wake": "change", "resuming": false, "builder_exit": 0, "verify": "pass", "head_before": "638601f55a33", "head_after": "812087cffdd9", "receipt": ".factory/receipts/r3_virtual_cam_defenses.md", "rung_status": "LANDED", "receipt_sidecar": null}, "ts": "2026-12-26T22:21:49.137745+00:00"}
 {"actor": "factory-tick", "tick_failed": {"rung": "r4", "problem": "builder TIMEOUT after 1500s", "verify": null, "transient": true, "head_before": "812087cffdd9", "head_after": null}, "ts": "2026-12-26T23:17:28.345256+00:00"}
+{"actor": "factory-tick", "tick": {"rung": "r4", "wake": "change", "resuming": true, "builder_exit": 0, "verify": "pass", "head_before": "4dd38b2710f3", "head_after": "a5a6dd14c12f", "receipt": ".factory/receipts/r4_strong_device_identity.md", "rung_status": "LANDED", "receipt_sidecar": null}, "ts": "2026-12-26T23:20:45.682660+00:00"}
+{"actor": "operator", "rung_updated": {"rung": "r5", "status": "IN_PROGRESS", "claimed_by": "builder-phase2-tick-r5"}, "ts": "2026-12-26T23:28:10.049968+00:00"}

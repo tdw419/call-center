@@ -2447,3 +2447,261 @@ async def test_r4_attestation_policy_and_platform_hook_red(mod_env):
         },
     )
     assert plat2.status_code == 200, plat2.text
+
+
+# =========================================================================
+# r5 (Blueprint §2/§7): WebRTC transport telemetry + matchmaking SLO observability
+# =========================================================================
+
+def _pcont(values: list[float], q: float) -> float | None:
+    """PERCENTILE_CONT-equivalent linear interpolation (deterministic oracle)."""
+    if not values:
+        return None
+    s = sorted(values)
+    if len(s) == 1:
+        return s[0]
+    pos = q * (len(s) - 1)
+    lo = int(pos)
+    if lo + 1 >= len(s):
+        return s[-1]
+    return s[lo] + (pos - lo) * (s[lo + 1] - s[lo])
+
+
+async def test_r5_webrtc_telemetry_ingest_persists_and_scopes_red(mod_env):
+    """RED: no ingest endpoint exists for client WebRTC connection telemetry
+    (candidate_type / transport_protocol / relay_rtt_ms / join_latency_ms),
+    and nothing persists or scopes it per session participant."""
+    client, spy_lk, spy_mod, settings = mod_env
+    enq = await _queued_session(client, "slo-tele-001")
+    H = {"Authorization": f"Bearer {enq['session_token']}"}
+
+    # Distinct-input gate: relay vs host reports must both land with their values
+    r1 = await client.post(
+        f"/v1/sessions/{enq['session_id']}/telemetry/webrtc",
+        headers=H,
+        json={
+            "candidate_type": "relay",
+            "transport_protocol": "tls",
+            "relay_rtt_ms": 85.0,
+            "join_latency_ms": 1234.0,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    b1 = r1.json()
+    assert b1["candidate_type"] == "relay"
+    assert b1["transport_protocol"] == "tls"
+
+    r2 = await client.post(
+        f"/v1/sessions/{enq['session_id']}/telemetry/webrtc",
+        headers=H,
+        json={
+            "candidate_type": "host",
+            "transport_protocol": "udp",
+            "relay_rtt_ms": None,
+            "join_latency_ms": 812.0,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT candidate_type, transport_protocol, relay_rtt_ms, join_latency_ms
+            FROM webrtc_telemetry
+            WHERE session_id = $1
+            ORDER BY reported_at ASC
+            """,
+            uuid.UUID(enq["session_id"]),
+        )
+        # NON-ZERO activity: both distinct reports persisted, values preserved
+        assert len(rows) == 2
+        assert rows[0]["candidate_type"] == "relay"
+        assert rows[0]["transport_protocol"] == "tls"
+        assert float(rows[0]["relay_rtt_ms"]) == 85.0
+        assert float(rows[0]["join_latency_ms"]) == 1234.0
+        assert rows[1]["candidate_type"] == "host"
+        assert rows[1]["relay_rtt_ms"] is None
+        assert float(rows[1]["join_latency_ms"]) == 812.0
+    finally:
+        await conn.close()
+
+    # Enum gates: candidate_type and transport_protocol are closed sets
+    bad = await client.post(
+        f"/v1/sessions/{enq['session_id']}/telemetry/webrtc",
+        headers=H,
+        json={"candidate_type": "tcp", "transport_protocol": "udp"},
+    )
+    assert bad.status_code == 422
+    bad2 = await client.post(
+        f"/v1/sessions/{enq['session_id']}/telemetry/webrtc",
+        headers=H,
+        json={"candidate_type": "relay", "transport_protocol": "sctp"},
+    )
+    assert bad2.status_code == 422
+
+    # Scope gate: another session's token cannot write telemetry here
+    other = await _queued_session(client, "slo-tele-002")
+    cross = await client.post(
+        f"/v1/sessions/{enq['session_id']}/telemetry/webrtc",
+        headers={"Authorization": f"Bearer {other['session_token']}"},
+        json={"candidate_type": "srflx", "transport_protocol": "udp"},
+    )
+    assert cross.status_code == 403
+
+
+async def test_r5_admin_slo_summary_windows_alerts_and_empty_guard_red(mod_env):
+    """RED: no admin SLO endpoint exists to compute assignment p99, assignment
+    success rate, TURN relay ratio, relay/join percentiles, or evaluate
+    blueprint alert thresholds over a configurable window."""
+    client, spy_lk, spy_mod, settings = mod_env
+
+    # No admin-authenticated SLO summary endpoint exists (RED: 404 route-missing;
+    # post-GREEN the route exists and this probe returns 403 auth-required).
+    probe = await client.get("/v1/admin/metrics/slo")
+    assert probe.status_code in (403, 404), probe.text
+
+    # ---- Seed two disjoint windows directly (deterministic fixtures) ----
+    healthy_created = datetime.now(timezone.utc) - timedelta(minutes=9)
+    breached_created = datetime.now(timezone.utc) - timedelta(minutes=55)
+
+    healthy_lat = [500.0, 800.0, 1200.0, 2000.0]     # p99 ~1976ms -> no breach
+    breached_lat = [1000.0, 2000.0, 3000.0, 5000.0]  # p99 4940ms -> breach
+    healthy_join = [400.0, 600.0, 900.0, 1100.0]
+    breached_join = [1000.0, 1200.0, 1500.0, 2500.0]
+    healthy_rtt = [5.0, 8.0, 10.0, 12.0]             # host rows, rtt null mostly
+    breached_relay_rtt = [10.0, 40.0, 45.0]          # 3 relay rows -> ratio 3/8
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    session_ids: list[str] = []
+    try:
+        tenant = PUBLIC_TENANT_ID
+        queue = await conn.fetchval(
+            "SELECT id FROM queues WHERE tenant_id = $1 AND name = 'public-random'",
+            tenant,
+        )
+        assert queue is not None
+
+        async def seed_session(created_at, lat_ms):
+            sid = await conn.fetchval(
+                """
+                INSERT INTO sessions (tenant_id, queue_id, state, created_at, matched_at)
+                VALUES ($1, $2, 'ended', $3::timestamptz, $3::timestamptz + make_interval(secs => $4))
+                RETURNING id
+                """,
+                tenant,
+                queue,
+                created_at,
+                lat_ms / 1000.0,
+            )
+            return sid
+
+        for lat in healthy_lat:
+            session_ids.append(str(await seed_session(healthy_created, lat)))
+        for lat in breached_lat:
+            session_ids.append(str(await seed_session(breached_created, lat)))
+        # One failed assignment in the breached window (still queued at eval time)
+        failed_id = await conn.fetchval(
+            """
+            INSERT INTO sessions (tenant_id, queue_id, state, created_at)
+            VALUES ($1, $2, 'queued', $3)
+            RETURNING id
+            """,
+            tenant,
+            queue,
+            breached_created,
+        )
+
+        async def seed_telemetry(sid, when, cand, proto, rtt, join):
+            await conn.execute(
+                """
+                INSERT INTO webrtc_telemetry
+                    (tenant_id, session_id, candidate_type, transport_protocol,
+                     relay_rtt_ms, join_latency_ms, reported_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                """,
+                tenant,
+                uuid.UUID(sid),
+                cand,
+                proto,
+                rtt,
+                join,
+                when,
+            )
+
+        for i, sid in enumerate(session_ids[:4]):  # healthy window: all host
+            await seed_telemetry(
+                sid, healthy_created, "host", "udp", healthy_rtt[i], healthy_join[i]
+            )
+        # Breached window: 3 relay + 1 host across 4 sessions
+        for i, sid in enumerate(session_ids[4:8]):
+            cand = "relay" if i < 3 else "host"
+            rtt = breached_relay_rtt[i] if i < 3 else None
+            await seed_telemetry(
+                sid, breached_created, cand, "tls", rtt, breached_join[i]
+            )
+    finally:
+        await conn.close()
+
+    # ---- Window 3: only healthy data -> zero alerts ----
+    resp = await client.get("/v1/admin/metrics/slo", params={"window_minutes": 15})
+    assert resp.status_code == 403, "SLO endpoint must require admin auth"
+    resp = await client.get(
+        "/v1/admin/metrics/slo", params={"window_minutes": 15}, headers=ADMIN_HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    healthy = resp.json()
+    assert healthy["window_minutes"] == 15
+    assert healthy["assignment_p99_ms"] == pytest.approx(_pcont(healthy_lat, 0.99), abs=1e-6)
+    assert healthy["assignment_success_rate"] == pytest.approx(1.0, abs=1e-9)
+    assert healthy["turn_relay_ratio"] == pytest.approx(0.0, abs=1e-9)
+    assert healthy["relay_rtt_p95_ms"] is None  # no relay rows -> null, not 0
+    assert healthy["join_latency_p95_ms"] == pytest.approx(_pcont(healthy_join, 0.95), abs=1e-6)
+    assert healthy["sample_counts"]["sessions"] == 4
+    assert healthy["sample_counts"]["matched_sessions"] == 4
+    assert healthy["sample_counts"]["webrtc_reports"] == 4
+    assert healthy["sample_counts"]["relay_reports"] == 0
+    assert healthy["alerts"] == []
+
+    # ---- Window 60: healthy + breached -> every breach alert fires ----
+    resp = await client.get(
+        "/v1/admin/metrics/slo", params={"window_minutes": 60}, headers=ADMIN_HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    full = resp.json()
+    all_lat = healthy_lat + breached_lat
+    all_join = healthy_join + breached_join
+    all_rtt = healthy_rtt + breached_relay_rtt
+    assert full["assignment_p99_ms"] == pytest.approx(_pcont(all_lat, 0.99), abs=1e-6)
+    assert full["assignment_success_rate"] == pytest.approx(8 / 9, abs=1e-6)
+    assert full["turn_relay_ratio"] == pytest.approx(3 / 8, abs=1e-9)
+    assert full["relay_rtt_p95_ms"] == pytest.approx(_pcont(all_rtt, 0.95), abs=1e-6)
+    assert full["join_latency_p95_ms"] == pytest.approx(_pcont(all_join, 0.95), abs=1e-6)
+    assert full["sample_counts"]["sessions"] == 9
+    assert full["sample_counts"]["matched_sessions"] == 8
+    assert full["sample_counts"]["webrtc_reports"] == 8
+    assert full["sample_counts"]["relay_reports"] == 3
+    fired = {a["alert"] for a in full["alerts"]}
+    assert fired == {
+        "assignment_p99_breach",          # p99 4860ms > 4000ms
+        "assignment_success_rate_low",    # 8/9 < 0.979
+        "turn_relay_ratio_high",          # 0.375 > 0.35
+        "relay_rtt_high",                 # p95 43.5ms > 30ms
+    }
+    for a in full["alerts"]:
+        assert a["value"] is not None and a["threshold"] is not None
+
+    # ---- Empty window guard: zero sessions -> nulls/zeros, no div-by-zero ----
+    resp = await client.get(
+        "/v1/admin/metrics/slo", params={"window_minutes": 2}, headers=ADMIN_HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    empty = resp.json()
+    assert empty["assignment_p99_ms"] is None
+    assert empty["assignment_success_rate"] is None
+    assert empty["turn_relay_ratio"] is None
+    assert empty["relay_rtt_p95_ms"] is None
+    assert empty["join_latency_p95_ms"] is None
+    assert empty["sample_counts"]["sessions"] == 0
+    assert empty["sample_counts"]["webrtc_reports"] == 0
+    assert empty["alerts"] == []
