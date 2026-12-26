@@ -1,0 +1,1496 @@
+import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import uuid
+import zlib
+
+import asyncpg
+import httpx
+import jwt
+from livekit import api as lk_api
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from call_center.app import create_app  # noqa: E402
+from call_center.config import Settings  # noqa: E402
+from call_center.livekit_client import LiveKitGateway  # noqa: E402
+from call_center.moderation import (  # noqa: E402
+    ClassifierResult,
+    HttpWebhookModerationClassifier,
+    ModerationGateway,
+    OpenAIModerationClassifier,
+    compute_frame_phash,
+    phash_hamming_distance,
+)
+from migrate import apply_migrations  # noqa: E402
+from seed import (  # noqa: E402
+    ACME_AGENT_ID,
+    ACME_SUPERVISOR_ID,
+    ACME_TENANT_ID,
+    PUBLIC_TENANT_ID,
+    seed,
+)
+
+TEST_DB_URL = "postgresql://jericho@/call_center?host=/var/run/postgresql"
+ADMIN_HEADERS = {"X-Admin-API-Key": "dev-admin-api-key"}
+
+
+def make_test_png(
+    *,
+    width: int = 16,
+    height: int = 16,
+    pattern: str = "gradient_a",
+    pixel_tweaks: dict[tuple[int, int], tuple[int, int, int]] | None = None,
+) -> bytes:
+    """Build a valid 8-bit RGB PNG using stdlib only."""
+    tweaks = pixel_tweaks or {}
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            if (x, y) in tweaks:
+                r, g, b = tweaks[(x, y)]
+            elif pattern == "gradient_a":
+                r = (x * 16 + y * 3) & 0xFF
+                g = (y * 14 + 20) & 0xFF
+                b = ((x ^ y) * 12) & 0xFF
+            elif pattern == "gradient_b":
+                r = ((width - 1 - x) * 16) & 0xFF
+                g = ((height - 1 - y) * 15) & 0xFF
+                b = (x * 9 + 70) & 0xFF
+            elif pattern == "checker":
+                v = 230 if ((x // 2 + y // 2) % 2 == 0) else 25
+                r, g, b = v, v, v
+            else:
+                r, g, b = 100, 140, 180
+            raw.extend((r, g, b))
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + ctype
+            + data
+            + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(raw)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def make_test_png_b64(**kwargs) -> str:
+    return base64.b64encode(make_test_png(**kwargs)).decode("ascii")
+
+
+async def pass_join_gate(client: httpx.AsyncClient, enq: dict, pattern: str = "gradient_a") -> dict:
+    resp = await client.post(
+        f"/v1/sessions/{enq['session_id']}/join-gate",
+        headers={"Authorization": f"Bearer {enq['session_token']}"},
+        json={"frame_b64": make_test_png_b64(pattern=pattern), "content_type": "image/png"},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+class SpyFrameClassifier:
+    """Controllable frame classifier spy for deterministic join-gate e2e tests."""
+
+    provider_name = "spy_moderation"
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.next_result: ClassifierResult | None = None
+        self.next_error: Exception | None = None
+
+    async def classify(self, frame_bytes: bytes, content_type: str) -> ClassifierResult:
+        self.calls.append(
+            {
+                "sha256": hashlib.sha256(frame_bytes).hexdigest(),
+                "bytes": len(frame_bytes),
+                "content_type": content_type,
+            }
+        )
+        if self.next_error is not None:
+            err = self.next_error
+            self.next_error = None
+            raise err
+        if self.next_result is not None:
+            res = self.next_result
+            self.next_result = None
+            return res
+        return ClassifierResult(
+            nsfw_score=0.02,
+            violence_score=0.01,
+            labels=[],
+            provider=self.provider_name,
+        )
+
+
+class SpyLiveKitGateway(LiveKitGateway):
+    """Uses REAL LiveKit JWT minting & webhook signature verification; spies on outbound RPC."""
+
+    def __init__(self, url: str, api_key: str, api_secret: str, db_url: str) -> None:
+        super().__init__(url, api_key, api_secret)
+        self.db_url = db_url
+        self.permission_updates: list[dict] = []
+        self.egress_calls: list[dict] = []
+        self.deleted_rooms: list[str] = []
+        self.fail_next_egress: bool = False
+        self.saw_starting_row_before_egress: bool = False
+
+    async def update_participant_permissions(
+        self,
+        *,
+        room_name: str,
+        identity: str,
+        can_publish: bool,
+        can_subscribe: bool = True,
+        can_publish_data: bool = True,
+        can_publish_sources: list[str] | None = None,
+        hidden: bool = False,
+    ) -> None:
+        self.permission_updates.append(
+            {
+                "room_name": room_name,
+                "identity": identity,
+                "can_publish": can_publish,
+                "can_subscribe": can_subscribe,
+                "can_publish_data": can_publish_data,
+                "can_publish_sources": can_publish_sources,
+                "hidden": hidden,
+            }
+        )
+
+    async def start_room_composite_egress(
+        self, *, room_name: str, filepath: str, bucket: str
+    ) -> str:
+        # REAL FIX #3 verification: assert recordings row ALREADY exists with status='starting'
+        # BEFORE LiveKit egress even completes!
+        conn = await asyncpg.connect(self.db_url)
+        try:
+            row = await conn.fetchrow(
+                "SELECT id, status, expires_at FROM recordings WHERE storage_uri = $1",
+                f"s3://{bucket}/{filepath}",
+            )
+            self.saw_starting_row_before_egress = bool(
+                row and row["status"] == "starting" and row["expires_at"] is not None
+            )
+        finally:
+            await conn.close()
+
+        self.egress_calls.append(
+            {"room_name": room_name, "filepath": filepath, "bucket": bucket}
+        )
+        if self.fail_next_egress:
+            self.fail_next_egress = False
+            raise RuntimeError("Simulated LiveKit Egress failure")
+        return f"EG_{uuid.uuid4().hex[:10]}"
+
+    async def delete_room(self, *, room_name: str) -> None:
+        self.deleted_rooms.append(room_name)
+
+
+def sign_livekit_webhook(payload: dict, api_key: str, api_secret: str) -> tuple[str, str]:
+    """Produces a cryptographically valid LiveKit webhook body + Authorization JWT."""
+    body = json.dumps(payload)
+    sha256_b64 = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("utf-8")
+    token = (
+        lk_api.AccessToken(api_key, api_secret)
+        .with_sha256(sha256_b64)
+        .with_ttl(timedelta(minutes=5))
+        .to_jwt()
+    )
+    return body, token
+
+
+@pytest.fixture
+async def mod_env():
+    settings = Settings(
+        database_url=TEST_DB_URL,
+        app_jwt_secret="test-secret-key-32-bytes-minimum-123456",
+        admin_api_key="dev-admin-api-key",
+        livekit_url="ws://localhost:7880",
+        livekit_api_key="devkey",
+        livekit_api_secret="devsecret_must_be_at_least_32_characters_long",
+        s3_recording_bucket="test-bucket",
+        run_background_worker=False,
+        reservation_ttl_seconds=20,
+    )
+    await apply_migrations(TEST_DB_URL)
+
+    # Clean tables before each test for deterministic isolation
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        await conn.execute(
+            """
+            TRUNCATE csam_hashes, usage_events, recordings, session_consents, sessions,
+                     caller_invites, match_history, user_blocks, public_users,
+                     supervisors, agents, queues, retention_policies, tenants
+            CASCADE
+            """
+        )
+    finally:
+        await conn.close()
+
+    await seed(TEST_DB_URL)
+    spy_lk = SpyLiveKitGateway(
+        settings.livekit_url,
+        settings.livekit_api_key,
+        settings.livekit_api_secret,
+        TEST_DB_URL,
+    )
+    spy_classifier = SpyFrameClassifier()
+    mod_gw = ModerationGateway(
+        classifier=spy_classifier,
+        nsfw_reject_threshold=settings.moderation_nsfw_reject_threshold,
+        violence_reject_threshold=settings.moderation_violence_reject_threshold,
+        review_threshold=settings.moderation_review_threshold,
+        phash_hamming_threshold=settings.moderation_phash_hamming_threshold,
+        fail_closed=settings.moderation_fail_closed,
+    )
+    app = create_app(
+        settings=settings,
+        livekit_gateway=spy_lk,
+        moderation_gateway=mod_gw,
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client, spy_lk, spy_classifier, settings
+
+
+@pytest.fixture
+async def env(mod_env):
+    client, spy_lk, _spy_classifier, settings = mod_env
+    yield client, spy_lk, settings
+
+
+# =========================================================================
+# TEST 1: CRITICAL #1 — Symmetric sessions claim & never loop-reap + ghost rescue
+# =========================================================================
+async def test_symmetric_claim_clears_reaper_and_ghost_rescues_partner(env):
+    client, spy_lk, settings = env
+
+    # Register & enqueue Peer A and Peer B in Public Random
+    reg_a = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "device-alpha-001", "display_name": "Alpha", "age_verified_18": True},
+        )
+    ).json()
+    reg_b = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "device-beta-002", "display_name": "Beta", "age_verified_18": True},
+        )
+    ).json()
+
+    enq_a = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {reg_a['access_token']}"},
+            json={"queue_name": "public-random", "topics": ["rust", "linux"]},
+        )
+    ).json()
+    enq_b = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {reg_b['access_token']}"},
+            json={"queue_name": "public-random", "topics": ["linux", "music"]},
+        )
+    ).json()
+    await pass_join_gate(client, enq_a, "gradient_a")
+    await pass_join_gate(client, enq_b, "gradient_b")
+
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+    assert tick["symmetric"] is not None
+    room = tick["symmetric"]["room_name"]
+
+    # Both peers mint LiveKit tokens -> MUST transition matched -> connecting & clear reserved_until
+    tok_a = await client.post(
+        f"/v1/sessions/{enq_a['session_id']}/token",
+        headers={"Authorization": f"Bearer {enq_a['session_token']}"},
+    )
+    tok_b = await client.post(
+        f"/v1/sessions/{enq_b['session_id']}/token",
+        headers={"Authorization": f"Bearer {enq_b['session_token']}"},
+    )
+    assert tok_a.status_code == 200 and tok_b.status_code == 200
+    assert tok_a.json()["room_name"] == room == tok_b.json()["room_name"]
+
+    # Verify DB state: both connecting, reserved_until IS NULL
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        rows = await conn.fetch(
+            "SELECT state, reserved_until FROM sessions WHERE id = ANY($1::uuid[])",
+            [enq_a["session_id"], enq_b["session_id"]],
+        )
+        assert all(r["state"] == "connecting" and r["reserved_until"] is None for r in rows)
+    finally:
+        await conn.close()
+
+    # Run reaper -> MUST reap 0 symmetric sessions!
+    reap_res = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["reaped"]
+    assert reap_res == {"reaped_asymmetric": 0, "abandoned_symmetric": 0, "rescued_symmetric": 0}
+
+    # Now test ghosting: Peer C claims, Peer D ghosts past reserved_until
+    reg_c = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "device-gamma-003", "display_name": "Gamma", "age_verified_18": True},
+        )
+    ).json()
+    reg_d = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "device-delta-004", "display_name": "Delta", "age_verified_18": True},
+        )
+    ).json()
+    enq_c = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {reg_c['access_token']}"},
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    enq_d = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {reg_d['access_token']}"},
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    await pass_join_gate(client, enq_c, "gradient_a")
+    await pass_join_gate(client, enq_d, "gradient_b")
+    await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)
+
+    # Only C claims; D ghosts
+    assert (
+        await client.post(
+            f"/v1/sessions/{enq_c['session_id']}/token",
+            headers={"Authorization": f"Bearer {enq_c['session_token']}"},
+        )
+    ).status_code == 200
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        orig_c_created = await conn.fetchval(
+            "SELECT created_at FROM sessions WHERE id = $1", uuid.UUID(enq_c["session_id"])
+        )
+        await conn.execute(
+            "UPDATE sessions SET reserved_until = NOW() - INTERVAL '5 seconds' WHERE id = $1",
+            uuid.UUID(enq_d["session_id"]),
+        )
+    finally:
+        await conn.close()
+
+    reap2 = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["reaped"]
+    assert reap2["abandoned_symmetric"] == 1
+    assert reap2["rescued_symmetric"] == 1
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        c_row = await conn.fetchrow(
+            "SELECT state, room_name, peer_session_id, created_at FROM sessions WHERE id = $1",
+            uuid.UUID(enq_c["session_id"]),
+        )
+        d_state = await conn.fetchval(
+            "SELECT state FROM sessions WHERE id = $1", uuid.UUID(enq_d["session_id"])
+        )
+        assert d_state == "abandoned"
+        assert c_row["state"] == "queued"
+        assert c_row["room_name"] is None
+        assert c_row["peer_session_id"] is None
+        assert c_row["created_at"] == orig_c_created  # keeps front-of-queue position!
+    finally:
+        await conn.close()
+
+
+# =========================================================================
+# TEST 2: CRITICAL #2 — Two-sided SFU video escalation (Symmetric + Asymmetric)
+# =========================================================================
+async def test_two_sided_video_escalation_symmetric_and_asymmetric(env):
+    client, spy_lk, settings = env
+
+    # --- A. Symmetric mutual opt-in ---
+    reg_a = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "vid-peer-a-001", "display_name": "A", "age_verified_18": True},
+        )
+    ).json()
+    reg_b = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "vid-peer-b-002", "display_name": "B", "age_verified_18": True},
+        )
+    ).json()
+    enq_a = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {reg_a['access_token']}"},
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    enq_b = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {reg_b['access_token']}"},
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    await pass_join_gate(client, enq_a, "gradient_a")
+    await pass_join_gate(client, enq_b, "gradient_b")
+    await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)
+
+    t_a = (
+        await client.post(
+            f"/v1/sessions/{enq_a['session_id']}/token",
+            headers={"Authorization": f"Bearer {enq_a['session_token']}"},
+        )
+    ).json()
+    t_b = (
+        await client.post(
+            f"/v1/sessions/{enq_b['session_id']}/token",
+            headers={"Authorization": f"Bearer {enq_b['session_token']}"},
+        )
+    ).json()
+
+    # Decode real LiveKit JWTs: initial chat mode MUST have canPublish=False
+    claims_a = jwt.decode(t_a["token"], settings.livekit_api_secret, algorithms=["HS256"])
+    claims_b = jwt.decode(t_b["token"], settings.livekit_api_secret, algorithms=["HS256"])
+    assert claims_a["video"]["canPublish"] is False
+    assert claims_b["video"]["canPublish"] is False
+
+    # Peer A opts in -> waits for Peer B, zero SFU updates yet
+    esc1 = (
+        await client.post(
+            f"/v1/sessions/{enq_a['session_id']}/escalate-video",
+            headers={"Authorization": f"Bearer {enq_a['session_token']}"},
+        )
+    ).json()
+    assert esc1["video_escalated"] is False
+    assert esc1["waiting_for_peer"] is True
+    assert len(spy_lk.permission_updates) == 0
+
+    # Peer B opts in -> BOTH peers upgraded at SFU!
+    esc2 = (
+        await client.post(
+            f"/v1/sessions/{enq_b['session_id']}/escalate-video",
+            headers={"Authorization": f"Bearer {enq_b['session_token']}"},
+        )
+    ).json()
+    assert esc2["video_escalated"] is True
+    upgraded = {u["identity"] for u in spy_lk.permission_updates}
+    assert upgraded == {f"caller_{enq_a['session_id']}", f"caller_{enq_b['session_id']}"}
+    assert all(
+        u["can_publish"] is True and "camera" in u["can_publish_sources"]
+        for u in spy_lk.permission_updates
+    )
+
+    # --- B. Asymmetric caller + agent two-sided upgrade ---
+    spy_lk.permission_updates.clear()
+    inv = (
+        await client.post(
+            "/v1/invites",
+            headers=ADMIN_HEADERS,
+            json={"tenant_id": str(ACME_TENANT_ID), "queue_name": "tech-support", "context": {"ticket": "T-1"}},
+        )
+    ).json()
+    red = (await client.post("/v1/invites/redeem", json={"token": inv["invite_token"]})).json()
+    ag = (
+        await client.post(
+            f"/v1/tenants/{ACME_TENANT_ID}/agents/{ACME_AGENT_ID}/token",
+            headers=ADMIN_HEADERS,
+            json={"set_status": "idle"},
+        )
+    ).json()
+    await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)
+
+    # Both parties consent
+    await client.post(
+        f"/v1/sessions/{red['session_id']}/consent",
+        headers={"Authorization": f"Bearer {red['session_token']}"},
+        json={"disclosure_version": red["disclosure"]["version"], "granted": True},
+    )
+    await client.post(
+        f"/v1/sessions/{red['session_id']}/consent",
+        headers={"Authorization": f"Bearer {ag['agent_token']}"},
+        json={"disclosure_version": red["disclosure"]["version"], "granted": True},
+    )
+    # Agent & caller claim tokens
+    ag_tok = (
+        await client.post(
+            f"/v1/sessions/{red['session_id']}/token",
+            headers={"Authorization": f"Bearer {ag['agent_token']}"},
+        )
+    ).json()
+    c_tok = (
+        await client.post(
+            f"/v1/sessions/{red['session_id']}/token",
+            headers={"Authorization": f"Bearer {red['session_token']}"},
+        )
+    ).json()
+    assert jwt.decode(ag_tok["token"], settings.livekit_api_secret, algorithms=["HS256"])["video"]["canPublish"] is False
+    assert jwt.decode(c_tok["token"], settings.livekit_api_secret, algorithms=["HS256"])["video"]["canPublish"] is False
+
+    # Caller approves video -> BOTH caller AND agent upgraded at SFU!
+    esc_asym = (
+        await client.post(
+            f"/v1/sessions/{red['session_id']}/escalate-video",
+            headers={"Authorization": f"Bearer {red['session_token']}"},
+        )
+    ).json()
+    assert esc_asym["video_escalated"] is True
+    assert {u["identity"] for u in spy_lk.permission_updates} == {
+        f"caller_{red['session_id']}",
+        f"agent_{ACME_AGENT_ID}",
+    }
+
+
+# =========================================================================
+# TEST 3: REAL #3, #4, #6 & MINOR #1 — Two-Party Consent, Supervisor, Row-First Egress, Metering
+# =========================================================================
+async def test_two_party_consent_supervisor_egress_row_first_and_metering(env):
+    client, spy_lk, settings = env
+
+    inv = (
+        await client.post(
+            "/v1/invites",
+            headers=ADMIN_HEADERS,
+            json={"tenant_id": str(ACME_TENANT_ID), "queue_name": "tech-support", "context": {"ticket": "SUP-99"}},
+        )
+    ).json()
+    red = (await client.post("/v1/invites/redeem", json={"token": inv["invite_token"]})).json()
+    sid = red["session_id"]
+
+    ag = (
+        await client.post(
+            f"/v1/tenants/{ACME_TENANT_ID}/agents/{ACME_AGENT_ID}/token",
+            headers=ADMIN_HEADERS,
+            json={"set_status": "idle"},
+        )
+    ).json()
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+    room_name = tick["asymmetric"]["room_name"]
+
+    # 1. Both caller AND agent blocked with 412 before consenting
+    r_c = await client.post(
+        f"/v1/sessions/{sid}/token", headers={"Authorization": f"Bearer {red['session_token']}"}
+    )
+    r_a = await client.post(
+        f"/v1/sessions/{sid}/token", headers={"Authorization": f"Bearer {ag['agent_token']}"}
+    )
+    assert r_c.status_code == 412 and "\n" not in r_c.json()["detail"]
+    assert r_a.status_code == 412
+
+    # 2. Stale disclosure version rejected with 409
+    r_stale = await client.post(
+        f"/v1/sessions/{sid}/consent",
+        headers={"Authorization": f"Bearer {red['session_token']}"},
+        json={"disclosure_version": "v-old", "granted": True},
+    )
+    assert r_stale.status_code == 409
+
+    # 3. Caller grants -> agent STILL blocked until agent consents too (true two-party!)
+    await client.post(
+        f"/v1/sessions/{sid}/consent",
+        headers={"Authorization": f"Bearer {red['session_token']}"},
+        json={"disclosure_version": red["disclosure"]["version"], "granted": True},
+    )
+    assert (
+        await client.post(
+            f"/v1/sessions/{sid}/token", headers={"Authorization": f"Bearer {ag['agent_token']}"}
+        )
+    ).status_code == 412
+
+    # Agent grants -> both mint tokens cleanly
+    c_res = (
+        await client.post(
+            f"/v1/sessions/{sid}/consent",
+            headers={"Authorization": f"Bearer {ag['agent_token']}"},
+            json={"disclosure_version": red["disclosure"]["version"], "granted": True},
+        )
+    ).json()
+    assert c_res["consent_status"] == "granted"
+    assert c_res["recording_enabled"] is True
+
+    assert (
+        await client.post(
+            f"/v1/sessions/{sid}/token", headers={"Authorization": f"Bearer {ag['agent_token']}"}
+        )
+    ).status_code == 200
+    assert (
+        await client.post(
+            f"/v1/sessions/{sid}/token", headers={"Authorization": f"Bearer {red['session_token']}"}
+        )
+    ).status_code == 200
+
+    # 4. Supervisor issuance, hidden listen JWT, and barge-in (REAL #6)
+    sup = (
+        await client.post(
+            f"/v1/tenants/{ACME_TENANT_ID}/supervisors/{ACME_SUPERVISOR_ID}/token",
+            headers=ADMIN_HEADERS,
+        )
+    ).json()
+    sup_lk = (
+        await client.post(
+            f"/v1/sessions/{sid}/token",
+            headers={"Authorization": f"Bearer {sup['supervisor_token']}"},
+        )
+    ).json()
+    sup_claims = jwt.decode(sup_lk["token"], settings.livekit_api_secret, algorithms=["HS256"])
+    assert sup_claims["video"]["hidden"] is True
+    assert sup_claims["video"]["canPublish"] is False
+    assert sup_claims["video"]["canPublishData"] is True
+
+    # 5. LiveKit Webhooks: 1st join + hidden supervisor do NOT activate or start egress (MINOR #1)
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    for ev_id, ident in [("ev_j1", f"caller_{sid}"), ("ev_sup", sup["identity"])]:
+        body, auth = sign_livekit_webhook(
+            {"id": ev_id, "event": "participant_joined", "room": {"name": room_name}, "participant": {"identity": ident, "joinedAt": now_ts - 60}},
+            settings.livekit_api_key,
+            settings.livekit_api_secret,
+        )
+        assert (await client.post("/v1/webhooks/livekit", content=body, headers={"Authorization": auth})).status_code == 200
+
+    s_mid = (
+        await client.get(f"/v1/sessions/{sid}", headers={"Authorization": f"Bearer {red['session_token']}"})
+    ).json()
+    assert s_mid["state"] == "connecting"
+    assert len(spy_lk.egress_calls) == 0
+
+    # 2nd non-hidden participant joins -> activates AND starts egress ROW-FIRST (REAL #3)
+    body2, auth2 = sign_livekit_webhook(
+        {"id": "ev_j2", "event": "participant_joined", "room": {"name": room_name}, "participant": {"identity": f"agent_{ACME_AGENT_ID}", "joinedAt": now_ts - 30}},
+        settings.livekit_api_key,
+        settings.livekit_api_secret,
+    )
+    assert (await client.post("/v1/webhooks/livekit", content=body2, headers={"Authorization": auth2})).status_code == 200
+
+    assert spy_lk.saw_starting_row_before_egress is True
+    assert len(spy_lk.egress_calls) == 1
+
+    # Supervisor barge-in upgrades hidden=False, canPublish=True
+    barge = await client.post(
+        f"/v1/sessions/{sid}/supervisor/barge",
+        headers={"Authorization": f"Bearer {sup['supervisor_token']}"},
+    )
+    assert barge.status_code == 200
+    assert spy_lk.permission_updates[-1]["identity"] == sup["identity"]
+    assert spy_lk.permission_updates[-1]["hidden"] is False
+    assert spy_lk.permission_updates[-1]["can_publish"] is True
+
+    # Verify recordings row updated to 'recording' with egress_id, then complete via egress_ended
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        rec = await conn.fetchrow("SELECT egress_id, status FROM recordings WHERE session_id = $1", uuid.UUID(sid))
+        assert rec["status"] == "recording" and rec["egress_id"] is not None
+        egress_id = rec["egress_id"]
+        # Backdate started_at by 45s so participant_left meters > 0 seconds
+        await conn.execute(
+            "UPDATE sessions SET started_at = NOW() - INTERVAL '45 seconds' WHERE id = $1",
+            uuid.UUID(sid),
+        )
+    finally:
+        await conn.close()
+
+    # Participant left (send TWICE to verify idempotency!)
+    leave_payload = {
+        "id": "ev_leave_1",
+        "event": "participant_left",
+        "room": {"name": room_name},
+        "participant": {"identity": f"caller_{sid}", "joinedAt": now_ts - 60},
+    }
+    b_l, a_l = sign_livekit_webhook(leave_payload, settings.livekit_api_key, settings.livekit_api_secret)
+    assert (await client.post("/v1/webhooks/livekit", content=b_l, headers={"Authorization": a_l})).status_code == 200
+    assert (await client.post("/v1/webhooks/livekit", content=b_l, headers={"Authorization": a_l})).status_code == 200
+
+    # Egress ended + Room finished
+    eg_payload = {
+        "id": "ev_eg_done",
+        "event": "egress_ended",
+        "egressInfo": {
+            "egressId": egress_id,
+            "startedAt": (now_ts - 45) * 1_000_000_000,
+            "endedAt": now_ts * 1_000_000_000,
+            "error": "",
+        },
+    }
+    b_eg, a_eg = sign_livekit_webhook(eg_payload, settings.livekit_api_key, settings.livekit_api_secret)
+    assert (await client.post("/v1/webhooks/livekit", content=b_eg, headers={"Authorization": a_eg})).status_code == 200
+
+    fin_payload = {"id": "ev_fin", "event": "room_finished", "room": {"name": room_name}}
+    b_fin, a_fin = sign_livekit_webhook(fin_payload, settings.livekit_api_key, settings.livekit_api_secret)
+    assert (await client.post("/v1/webhooks/livekit", content=b_fin, headers={"Authorization": a_fin})).status_code == 200
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        usage = await conn.fetch("SELECT metric, quantity FROM usage_events WHERE session_id = $1", uuid.UUID(sid))
+        metrics = {r["metric"]: r["quantity"] for r in usage}
+        assert len(usage) == 2  # idempotent: 1 participant_seconds + 1 recording_seconds
+        assert metrics["participant_seconds"] >= 40
+        assert metrics["recording_seconds"] == 45
+
+        rec_final = await conn.fetchrow("SELECT status, duration_seconds FROM recordings WHERE egress_id = $1", egress_id)
+        assert rec_final["status"] == "ready" and rec_final["duration_seconds"] == 45
+
+        agent_row = await conn.fetchrow("SELECT status, active_sessions FROM agents WHERE id = $1", ACME_AGENT_ID)
+        assert agent_row["status"] == "idle" and agent_row["active_sessions"] == 0
+    finally:
+        await conn.close()
+
+
+# =========================================================================
+# TEST 4: REAL #5 & MINOR #4 — Public Safety, Scoped Blocks, Next, Reaper Strike Policy
+# =========================================================================
+async def test_public_safety_scoped_blocks_company_cross_dept_and_reaper_knob(env):
+    client, spy_lk, settings = env
+
+    # Under-18 rejected
+    r18 = await client.post(
+        "/v1/public/register",
+        json={"device_token": "underage-dev-01", "display_name": "Kid", "age_verified_18": False},
+    )
+    assert r18.status_code == 403
+
+    # Company Random: Alice (eng), Bob (eng), Carol (design) -> Alice matches Carol (cross-dept!)
+    emp_ids = [str(uuid.uuid4()) for _ in range(3)]
+    emp_tokens = []
+    for uid, name, dept in zip(emp_ids, ["Alice", "Bob", "Carol"], ["engineering", "engineering", "design"]):
+        t = (
+            await client.post(
+                f"/v1/tenants/{ACME_TENANT_ID}/employees/token",
+                headers=ADMIN_HEADERS,
+                json={"user_id": uid, "display_name": name, "department": dept},
+            )
+        ).json()["employee_token"]
+        emp_tokens.append((uid, dept, t))
+
+    enqs = []
+    for uid, dept, tok in emp_tokens:
+        e = (
+            await client.post(
+                "/v1/company/enqueue",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"queue_name": "company-random", "department": dept},
+            )
+        ).json()
+        enqs.append((uid, dept, e))
+
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+    matched_ids = {tick["symmetric"]["session_a"], tick["symmetric"]["session_b"]}
+    # Alice (enqs[0]) MUST match Carol (enqs[2], design), NOT Bob (enqs[1], engineering)
+    assert matched_ids == {enqs[0][2]["session_id"], enqs[2][2]["session_id"]}
+
+    # Test tenant-scoped block vs global block:
+    # Block between Alice & Carol scoped to PUBLIC_TENANT_ID does NOT stop Acme match,
+    # while global block DOES prevent future matches.
+    await client.post(
+        "/v1/users/block",
+        headers={"Authorization": f"Bearer {emp_tokens[0][2]}"},
+        json={"blocked_user_id": emp_ids[1], "scope": "tenant", "reason": "test"},
+    )
+    # Also test "Next" + repeat cooldown + abuse report cooldown on public user
+    p1 = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "pub-next-01", "display_name": "P1", "age_verified_18": True},
+        )
+    ).json()
+    p2 = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "pub-next-02", "display_name": "P2", "age_verified_18": True},
+        )
+    ).json()
+    s1 = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {p1['access_token']}"},
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    s2 = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers={"Authorization": f"Bearer {p2['access_token']}"},
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    await pass_join_gate(client, s1, "gradient_a")
+    await pass_join_gate(client, s2, "gradient_b")
+    m = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["symmetric"]
+    assert m is not None
+
+    # P1 clicks Next -> room deleted, P1 re-queued, and report_abuse puts P2 in cooldown
+    nxt = await client.post(
+        f"/v1/sessions/{s1['session_id']}/next",
+        headers={"Authorization": f"Bearer {s1['session_token']}"},
+    )
+    assert nxt.status_code == 200
+    assert m["room_name"] in spy_lk.deleted_rooms
+
+    await client.post(
+        "/v1/users/block",
+        headers={"Authorization": f"Bearer {p1['access_token']}"},
+        json={"blocked_user_id": p2["user_id"], "scope": "global", "report_abuse": True},
+    )
+    p2_requeue = await client.post(
+        "/v1/public/enqueue",
+        headers={"Authorization": f"Bearer {p2['access_token']}"},
+        json={"queue_name": "public-random"},
+    )
+    assert p2_requeue.status_code == 429  # cooldown enforced!
+
+    # Test MINOR #4: Reaper strike knob (max_missed_offers_before_offline = 3)
+    inv = (
+        await client.post(
+            "/v1/invites",
+            headers=ADMIN_HEADERS,
+            json={"tenant_id": str(ACME_TENANT_ID), "queue_name": "tech-support", "context": {}},
+        )
+    ).json()
+    red = (await client.post("/v1/invites/redeem", json={"token": inv["invite_token"]})).json()
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        for expected_strikes, expected_status in [(1, "idle"), (2, "idle"), (3, "offline")]:
+            t = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+            assert t["asymmetric"]["session_id"] == red["session_id"]
+            await conn.execute(
+                "UPDATE sessions SET reserved_until = NOW() - INTERVAL '5 seconds' WHERE id = $1",
+                uuid.UUID(red["session_id"]),
+            )
+            r = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["reaped"]
+            assert r["reaped_asymmetric"] == 1
+            ag_row = await conn.fetchrow(
+                "SELECT status, missed_offers FROM agents WHERE id = $1", ACME_AGENT_ID
+            )
+            assert ag_row["missed_offers"] == expected_strikes
+            assert ag_row["status"] == expected_status
+    finally:
+        await conn.close()
+
+
+# =========================================================================
+# TEST 5: Consent decline abort + Egress RPC failure marks row 'failed' (no orphan)
+# =========================================================================
+async def test_consent_decline_aborts_and_egress_failure_marks_failed(env):
+    client, spy_lk, settings = env
+
+    # A. Caller declines required recording -> session abandoned, agent released to idle
+    inv = (
+        await client.post(
+            "/v1/invites",
+            headers=ADMIN_HEADERS,
+            json={"tenant_id": str(ACME_TENANT_ID), "queue_name": "tech-support", "context": {}},
+        )
+    ).json()
+    red = (await client.post("/v1/invites/redeem", json={"token": inv["invite_token"]})).json()
+    await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)
+
+    dec = (
+        await client.post(
+            f"/v1/sessions/{red['session_id']}/consent",
+            headers={"Authorization": f"Bearer {red['session_token']}"},
+            json={"disclosure_version": red["disclosure"]["version"], "granted": False},
+        )
+    ).json()
+    assert dec["status"] == "abandoned"
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        ag_row = await conn.fetchrow("SELECT status, active_sessions FROM agents WHERE id = $1", ACME_AGENT_ID)
+        assert ag_row["status"] == "idle" and ag_row["active_sessions"] == 0
+    finally:
+        await conn.close()
+
+    # B. Egress RPC failure marks pre-inserted recordings row as 'failed' (never orphaned)
+    inv2 = (
+        await client.post(
+            "/v1/invites",
+            headers=ADMIN_HEADERS,
+            json={"tenant_id": str(ACME_TENANT_ID), "queue_name": "tech-support", "context": {}},
+        )
+    ).json()
+    red2 = (await client.post("/v1/invites/redeem", json={"token": inv2["invite_token"]})).json()
+    ag = (
+        await client.post(
+            f"/v1/tenants/{ACME_TENANT_ID}/agents/{ACME_AGENT_ID}/token",
+            headers=ADMIN_HEADERS,
+            json={"set_status": "idle"},
+        )
+    ).json()
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+    room2 = tick["asymmetric"]["room_name"]
+    sid2 = red2["session_id"]
+
+    await client.post(
+        f"/v1/sessions/{sid2}/consent",
+        headers={"Authorization": f"Bearer {red2['session_token']}"},
+        json={"disclosure_version": red2["disclosure"]["version"], "granted": True},
+    )
+    await client.post(
+        f"/v1/sessions/{sid2}/consent",
+        headers={"Authorization": f"Bearer {ag['agent_token']}"},
+        json={"disclosure_version": red2["disclosure"]["version"], "granted": True},
+    )
+    await client.post(f"/v1/sessions/{sid2}/token", headers={"Authorization": f"Bearer {ag['agent_token']}"})
+    await client.post(f"/v1/sessions/{sid2}/token", headers={"Authorization": f"Bearer {red2['session_token']}"})
+
+    spy_lk.fail_next_egress = True
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    b1, a1 = sign_livekit_webhook(
+        {"id": "ev_f1", "event": "participant_joined", "room": {"name": room2}, "participant": {"identity": f"caller_{sid2}", "joinedAt": now_ts}},
+        settings.livekit_api_key,
+        settings.livekit_api_secret,
+    )
+    await client.post("/v1/webhooks/livekit", content=b1, headers={"Authorization": a1})
+
+    b2, a2 = sign_livekit_webhook(
+        {"id": "ev_f2", "event": "participant_joined", "room": {"name": room2}, "participant": {"identity": f"agent_{ACME_AGENT_ID}", "joinedAt": now_ts}},
+        settings.livekit_api_key,
+        settings.livekit_api_secret,
+    )
+    with pytest.raises(RuntimeError, match="Simulated LiveKit Egress failure"):
+        await client.post("/v1/webhooks/livekit", content=b2, headers={"Authorization": a2})
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        rec = await conn.fetchrow("SELECT status, expires_at FROM recordings WHERE session_id = $1", uuid.UUID(sid2))
+        assert rec["status"] == "failed" and rec["expires_at"] is not None
+    finally:
+        await conn.close()
+
+
+# =========================================================================
+# TEST: Blueprint §2 — sliding-window skip/ticket flood gate on the roulette
+# =========================================================================
+async def test_roulette_rate_limit_blocks_skip_spam_and_flood(env):
+    client, spy_lk, settings = env
+    cap = settings.roulette_rate_max_sessions  # default 6
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    reg = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "pub-ratelimit-01", "display_name": "RL", "age_verified_18": True},
+        )
+    ).json()
+
+    # First `cap` enqueues succeed, then the flood gate closes.
+    last = None
+    for i in range(cap):
+        last = await client.post(
+            "/v1/public/enqueue",
+            headers=H(reg["access_token"]),
+            json={"queue_name": "public-random"},
+        )
+        assert last.status_code == 200, f"enqueue #{i+1} unexpectedly failed: {last.text}"
+    blocked = await client.post(
+        "/v1/public/enqueue",
+        headers=H(reg["access_token"]),
+        json={"queue_name": "public-random"},
+    )
+    assert blocked.status_code == 429
+
+    # /next re-queues too, so the same gate caps skip churn: a fresh user can
+    # skip (cap - 1) times after their initial enqueue, then must 429.
+    reg2 = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "pub-ratelimit-02", "display_name": "RL2", "age_verified_18": True},
+        )
+    ).json()
+    s = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers=H(reg2["access_token"]),
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    sid, tok = s["session_id"], s["session_token"]
+    for i in range(cap - 1):
+        nxt = await client.post(f"/v1/sessions/{sid}/next", headers=H(tok))
+        assert nxt.status_code == 200, f"skip #{i+1} unexpectedly failed: {nxt.text}"
+        sid = nxt.json()["new_session_id"]
+        tok = nxt.json()["session_token"]
+    last_skip = await client.post(f"/v1/sessions/{sid}/next", headers=H(tok))
+    assert last_skip.status_code == 429, last_skip.text
+
+
+# =========================================================================
+# TEST 7: Blueprint §4 — Pre-match join gate blocks unverified users & unblurs clean pair
+# =========================================================================
+async def test_join_gate_pre_match_blocks_unverified_and_unblurs_clean_pair(mod_env):
+    client, _spy_lk, spy_mod, _settings = mod_env
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    reg_a = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "jg-clean-a-001", "display_name": "CleanA", "age_verified_18": True},
+        )
+    ).json()
+    reg_b = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "jg-clean-b-002", "display_name": "CleanB", "age_verified_18": True},
+        )
+    ).json()
+    enq_a = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers=H(reg_a["access_token"]),
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    enq_b = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers=H(reg_b["access_token"]),
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+
+    assert enq_a["join_gate_mode"] == "pre_match"
+    assert enq_a["join_gate_status"] == "pending"
+    assert enq_a["peer_blurred"] is True
+
+    # Neither passed join gate -> matcher MUST NOT pair them!
+    tick0 = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+    assert tick0["symmetric"] is None
+
+    # Only A passes -> still cannot pair with unchecked B!
+    res_a = await pass_join_gate(client, enq_a, "gradient_a")
+    assert res_a["decision"] == "pass"
+    assert res_a["join_gate_status"] == "passed"
+    assert len(spy_mod.calls) == 1
+
+    tick1 = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+    assert tick1["symmetric"] is None
+
+    # B passes -> now both match AND peer_blurred flips to False!
+    res_b = await pass_join_gate(client, enq_b, "gradient_b")
+    assert res_b["join_gate_status"] == "passed"
+    assert len(spy_mod.calls) == 2
+
+    tick2 = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()
+    assert tick2["symmetric"] is not None
+    assert tick2["symmetric"]["peer_blurred"] is False
+
+    info_a = (await client.get(f"/v1/sessions/{enq_a['session_id']}", headers=H(enq_a["session_token"]))).json()
+    assert info_a["join_gate_status"] == "passed"
+    assert info_a["peer_blurred"] is False
+
+    tok_a = await client.post(f"/v1/sessions/{enq_a['session_id']}/token", headers=H(enq_a["session_token"]))
+    assert tok_a.status_code == 200
+    assert tok_a.json()["peer_blurred"] is False
+
+
+# =========================================================================
+# TEST 8: Blueprint §4/§6 — CSAM exact SHA-256 + perceptual dHash match bans & logs NCMEC incident
+# =========================================================================
+async def test_join_gate_csam_exact_and_perceptual_hash_bans_and_logs_ncmec_incident(mod_env):
+    client, _spy_lk, spy_mod, _settings = mod_env
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    # Register a known-bad reference frame in csam_hashes via admin endpoint
+    bad_png = make_test_png(pattern="gradient_a")
+    reg_hash = await client.post(
+        "/v1/admin/moderation/csam-hashes",
+        headers=ADMIN_HEADERS,
+        json={
+            "source": "ncmec_voluntary",
+            "frame_b64": base64.b64encode(bad_png).decode("ascii"),
+            "notes": "synthetic test hash",
+        },
+    )
+    assert reg_hash.status_code == 200, reg_hash.text
+    hash_info = reg_hash.json()
+    assert hash_info["sha256_hex"] == hashlib.sha256(bad_png).hexdigest()
+    assert hash_info["phash"] is not None
+
+    # 1) Exact SHA-256 hit -> 403, short-circuits before classifier, hard ban, pending_ncmec_report
+    u1 = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "jg-csam-exact-01", "display_name": "Bad1", "age_verified_18": True},
+        )
+    ).json()
+    e1 = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers=H(u1["access_token"]),
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    jg1 = await client.post(
+        f"/v1/sessions/{e1['session_id']}/join-gate",
+        headers=H(e1["session_token"]),
+        json={"frame_b64": base64.b64encode(bad_png).decode("ascii"), "content_type": "image/png"},
+    )
+    assert jg1.status_code == 403
+    assert len(spy_mod.calls) == 0  # Short-circuited! Never sent CSAM bytes to third-party API
+
+    # Re-registering banned device MUST be rejected with 403
+    re_reg = await client.post(
+        "/v1/public/register",
+        json={"device_token": "jg-csam-exact-01", "display_name": "Bad1", "age_verified_18": True},
+    )
+    assert re_reg.status_code == 403
+
+    # 2) Near-duplicate perceptual dHash hit (1 tweaked pixel -> different SHA-256, same/close dHash!)
+    tweaked_png = make_test_png(pattern="gradient_a", pixel_tweaks={(0, 0): (1, 1, 1)})
+    assert hashlib.sha256(tweaked_png).digest() != hashlib.sha256(bad_png).digest()
+    assert phash_hamming_distance(compute_frame_phash(bad_png), compute_frame_phash(tweaked_png)) <= 6
+
+    u2 = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "jg-csam-phash-02", "display_name": "Bad2", "age_verified_18": True},
+        )
+    ).json()
+    e2 = (
+        await client.post(
+            "/v1/public/enqueue",
+            headers=H(u2["access_token"]),
+            json={"queue_name": "public-random"},
+        )
+    ).json()
+    jg2 = await client.post(
+        f"/v1/sessions/{e2['session_id']}/join-gate",
+        headers=H(e2["session_token"]),
+        json={"frame_b64": base64.b64encode(tweaked_png).decode("ascii"), "content_type": "image/png"},
+    )
+    assert jg2.status_code == 403
+    assert len(spy_mod.calls) == 0  # Also caught by perceptual hash before classifier!
+
+    # Verify DB enforcement & NCMEC incident preservation
+    incidents = (
+        await client.get(
+            "/v1/admin/moderation/incidents",
+            headers=ADMIN_HEADERS,
+            params={"escalation_status": "pending_ncmec_report"},
+        )
+    ).json()["incidents"]
+    assert len(incidents) == 2
+    assert all(
+        inc["incident_type"] == "csam_hash_match"
+        and inc["severity"] == "critical"
+        and inc["enforcement_action"] == "permanent_ban_csam"
+        for inc in incidents
+    )
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        for uid in (u1["user_id"], u2["user_id"]):
+            row = await conn.fetchrow(
+                "SELECT reputation_score, strike_count, banned_at FROM public_users WHERE id = $1",
+                uuid.UUID(uid),
+            )
+            assert row["banned_at"] is not None
+            assert row["reputation_score"] == 0
+            assert row["strike_count"] >= 3
+    finally:
+        await conn.close()
+
+
+# =========================================================================
+# TEST 9: Blueprint §4 — Blur-overlay mode unblurs on mutual pass & rescues peer on NSFW fail
+# =========================================================================
+async def test_join_gate_blur_overlay_unblurs_pair_and_rescues_peer_on_nsfw_reject(mod_env):
+    client, spy_lk, spy_mod, settings = mod_env
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    # Switch public-random to blur_overlay + initial_mode='video' to test blur-gated SFU unlock
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        await conn.execute(
+            """
+            UPDATE queues
+            SET join_gate_mode = 'blur_overlay', initial_mode = 'video'
+            WHERE tenant_id = $1 AND name = 'public-random'
+            """,
+            PUBLIC_TENANT_ID,
+        )
+    finally:
+        await conn.close()
+
+    # --- Part A: Mutual pass lifts blur & upgrades SFU camera permissions ---
+    ua = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "blur-a-001", "display_name": "BlurA", "age_verified_18": True},
+        )
+    ).json()
+    ub = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "blur-b-002", "display_name": "BlurB", "age_verified_18": True},
+        )
+    ).json()
+    ea = (await client.post("/v1/public/enqueue", headers=H(ua["access_token"]), json={"queue_name": "public-random"})).json()
+    eb = (await client.post("/v1/public/enqueue", headers=H(ub["access_token"]), json={"queue_name": "public-random"})).json()
+
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["symmetric"]
+    assert tick is not None and tick["peer_blurred"] is True
+
+    # Minting token while blurred MUST withhold camera publish!
+    ta = (await client.post(f"/v1/sessions/{ea['session_id']}/token", headers=H(ea["session_token"]))).json()
+    tb = (await client.post(f"/v1/sessions/{eb['session_id']}/token", headers=H(eb["session_token"]))).json()
+    assert ta["peer_blurred"] is True and tb["peer_blurred"] is True
+    assert jwt.decode(ta["token"], settings.livekit_api_secret, algorithms=["HS256"])["video"]["canPublish"] is False
+    assert jwt.decode(tb["token"], settings.livekit_api_secret, algorithms=["HS256"])["video"]["canPublish"] is False
+
+    # Peer A passes -> still blurred until Peer B also passes!
+    p_a = await pass_join_gate(client, ea, "gradient_a")
+    assert p_a["peer_blurred"] is True and p_a["waiting_for_peer"] is True
+    assert len(spy_lk.permission_updates) == 0
+
+    # Peer B passes -> BOTH unblur AND SFU camera publish unlocks!
+    p_b = await pass_join_gate(client, eb, "gradient_b")
+    assert p_b["peer_blurred"] is False and p_b["waiting_for_peer"] is False
+    assert {u["identity"] for u in spy_lk.permission_updates} == {
+        f"caller_{ea['session_id']}",
+        f"caller_{eb['session_id']}",
+    }
+
+    # --- Part B: NSFW rejection mid-blur deletes room, penalizes offender, rescues innocent peer ---
+    uc = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "blur-c-003", "display_name": "InnocentC", "age_verified_18": True},
+        )
+    ).json()
+    ud = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "blur-d-004", "display_name": "NsfwD", "age_verified_18": True},
+        )
+    ).json()
+    ec = (await client.post("/v1/public/enqueue", headers=H(uc["access_token"]), json={"queue_name": "public-random"})).json()
+    ed = (await client.post("/v1/public/enqueue", headers=H(ud["access_token"]), json={"queue_name": "public-random"})).json()
+
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        orig_c_created = await conn.fetchval(
+            "SELECT created_at FROM sessions WHERE id = $1", uuid.UUID(ec["session_id"])
+        )
+    finally:
+        await conn.close()
+
+    tick2 = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["symmetric"]
+    assert tick2 is not None
+    room_nsfw = tick2["room_name"]
+
+    # Innocent C passes join gate
+    await pass_join_gate(client, ec, "gradient_a")
+
+    # Offender D fails classifier with high NSFW score
+    spy_mod.next_result = ClassifierResult(
+        nsfw_score=0.94,
+        violence_score=0.01,
+        labels=["explicit_nudity"],
+        provider="spy_moderation",
+    )
+    fail_d = await client.post(
+        f"/v1/sessions/{ed['session_id']}/join-gate",
+        headers=H(ed["session_token"]),
+        json={"frame_b64": make_test_png_b64(pattern="checker"), "content_type": "image/png"},
+    )
+    assert fail_d.status_code == 403
+    assert room_nsfw in spy_lk.deleted_rooms
+
+    # Innocent C MUST be rescued back to queued preserving created_at & passed status
+    conn = await asyncpg.connect(TEST_DB_URL)
+    try:
+        c_row = await conn.fetchrow(
+            "SELECT state, room_name, peer_session_id, join_gate_status, created_at FROM sessions WHERE id = $1",
+            uuid.UUID(ec["session_id"]),
+        )
+        assert c_row["state"] == "queued"
+        assert c_row["room_name"] is None
+        assert c_row["peer_session_id"] is None
+        assert c_row["join_gate_status"] == "passed"
+        assert c_row["created_at"] == orig_c_created
+
+        d_user = await conn.fetchrow(
+            "SELECT strike_count, reputation_score, cooldown_until FROM public_users WHERE id = $1",
+            uuid.UUID(ud["user_id"]),
+        )
+        assert d_user["strike_count"] == 1
+        assert d_user["reputation_score"] == 65
+        assert d_user["cooldown_until"] is not None
+    finally:
+        await conn.close()
+
+    # Offender D is in cooldown and cannot immediately re-enqueue
+    d_requeue = await client.post(
+        "/v1/public/enqueue",
+        headers=H(ud["access_token"]),
+        json={"queue_name": "public-random"},
+    )
+    assert d_requeue.status_code == 429
+
+
+# =========================================================================
+# TEST 10: Blueprint §4 — Borderline score holds fail-closed for human review & admin resolution
+# =========================================================================
+async def test_join_gate_borderline_review_and_admin_resolution(mod_env):
+    client, _spy_lk, spy_mod, _settings = mod_env
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    u1 = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "jg-review-01", "display_name": "Rev1", "age_verified_18": True},
+        )
+    ).json()
+    u2 = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "jg-review-02", "display_name": "Rev2", "age_verified_18": True},
+        )
+    ).json()
+    e1 = (await client.post("/v1/public/enqueue", headers=H(u1["access_token"]), json={"queue_name": "public-random"})).json()
+    e2 = (await client.post("/v1/public/enqueue", headers=H(u2["access_token"]), json={"queue_name": "public-random"})).json()
+
+    await pass_join_gate(client, e2, "gradient_b")
+
+    # Borderline score (between 0.45 and 0.75) -> 202, fail-closed review, cannot match
+    spy_mod.next_result = ClassifierResult(
+        nsfw_score=0.58,
+        violence_score=0.05,
+        labels=["suggestive"],
+        provider="spy_moderation",
+    )
+    r1 = await client.post(
+        f"/v1/sessions/{e1['session_id']}/join-gate",
+        headers=H(e1["session_token"]),
+        json={"frame_b64": make_test_png_b64(pattern="gradient_a"), "content_type": "image/png"},
+    )
+    assert r1.status_code == 202
+    r1_data = r1.json()
+    assert r1_data["join_gate_status"] == "review"
+    assert r1_data["peer_blurred"] is True
+    inc_id = r1_data["incident_id"]
+
+    # Matcher MUST NOT pair a session under human review
+    assert (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["symmetric"] is None
+
+    # Admin approves the borderline incident -> session becomes passed and matches cleanly!
+    res = await client.post(
+        f"/v1/admin/moderation/incidents/{inc_id}/resolve",
+        headers=ADMIN_HEADERS,
+        json={"action": "approve", "reviewer": "mod-alice"},
+    )
+    assert res.status_code == 200
+    assert res.json()["escalation_status"] == "resolved_approved"
+
+    tick = (await client.post("/v1/admin/tick", headers=ADMIN_HEADERS)).json()["symmetric"]
+    assert tick is not None
+    assert tick["peer_blurred"] is False
+
+
+# =========================================================================
+# TEST 11: Provider adapters (OpenAI + HTTP), fail-closed outage, and pure-Python PNG dHash
+# =========================================================================
+async def test_moderation_provider_adapters_fail_closed_and_png_dhash(mod_env):
+    client, _spy_lk, spy_mod, _settings = mod_env
+    H = lambda tok: {"Authorization": f"Bearer {tok}"}
+
+    # 1. Pure-Python PNG dHash: near-duplicate small Hamming distance vs distinct image large distance
+    png_a = make_test_png(pattern="gradient_a")
+    png_a_tweak = make_test_png(pattern="gradient_a", pixel_tweaks={(2, 2): (5, 5, 5)})
+    png_b = make_test_png(pattern="gradient_b")
+    h_a = compute_frame_phash(png_a)
+    h_a_tweak = compute_frame_phash(png_a_tweak)
+    h_b = compute_frame_phash(png_b)
+    assert phash_hamming_distance(h_a, h_a_tweak) <= 4
+    assert phash_hamming_distance(h_a, h_b) >= 16
+
+    # 2. OpenAIModerationClassifier via httpx.MockTransport
+    async def openai_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer test-openai-key"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "omni-moderation-latest"
+        assert body["input"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "flagged": True,
+                        "categories": {"sexual": True, "violence": False},
+                        "category_scores": {"sexual": 0.91, "violence": 0.02},
+                    }
+                ]
+            },
+        )
+
+    oa = OpenAIModerationClassifier(
+        api_key="test-openai-key",
+        transport=httpx.MockTransport(openai_handler),
+    )
+    oa_res = await oa.classify(png_a, "image/png")
+    assert oa_res.nsfw_score == pytest.approx(0.91)
+    assert oa_res.violence_score == pytest.approx(0.02)
+    assert oa_res.labels == ["sexual"]
+
+    # 3. HttpWebhookModerationClassifier via httpx.MockTransport
+    async def http_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer test-http-key"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["sha256_hex"] == hashlib.sha256(png_b).hexdigest()
+        return httpx.Response(
+            200,
+            json={
+                "nsfw_score": 0.04,
+                "violence_score": 0.88,
+                "labels": ["graphic_violence"],
+                "provider": "self_hosted_l4",
+            },
+        )
+
+    hc = HttpWebhookModerationClassifier(
+        url="https://mod.internal/v1/classify",
+        api_key="test-http-key",
+        transport=httpx.MockTransport(http_handler),
+    )
+    hc_res = await hc.classify(png_b, "image/png")
+    assert hc_res.provider == "self_hosted_l4"
+    assert hc_res.violence_score == pytest.approx(0.88)
+    assert hc_res.labels == ["graphic_violence"]
+
+    # 4. Classifier error fails closed -> 202 review, never silently passes!
+    u = (
+        await client.post(
+            "/v1/public/register",
+            json={"device_token": "jg-outage-01", "display_name": "Outage", "age_verified_18": True},
+        )
+    ).json()
+    e = (await client.post("/v1/public/enqueue", headers=H(u["access_token"]), json={"queue_name": "public-random"})).json()
+    spy_mod.next_error = RuntimeError("Upstream moderation API timeout")
+
+    outage_resp = await client.post(
+        f"/v1/sessions/{e['session_id']}/join-gate",
+        headers=H(e["session_token"]),
+        json={"frame_b64": make_test_png_b64(pattern="gradient_a"), "content_type": "image/png"},
+    )
+    assert outage_resp.status_code == 202
+    assert outage_resp.json()["join_gate_status"] == "review"
+    assert outage_resp.json()["peer_blurred"] is True
+    assert "classifier_error_fail_closed" in outage_resp.json()["labels"]

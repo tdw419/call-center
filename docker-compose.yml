@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: callcenter
+      POSTGRES_PASSWORD: callcenter
+      POSTGRES_DB: call_center
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U callcenter -d call_center"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit.yaml --dev
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "50000-50100:50000-50100/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  api:
+    image: python:3.12-slim
+    working_dir: /app
+    command: >
+      sh -c "pip install --no-cache-dir -e . &&
+             python scripts/migrate.py &&
+             python scripts/seed.py &&
+             uvicorn call_center.app:app --host 0.0.0.0 --port 8000"
+    environment:
+      DATABASE_URL: postgresql://callcenter:callcenter@postgres:5432/call_center
+      APP_JWT_SECRET: dev-app-jwt-secret-change-me-in-production-32bytes
+      ADMIN_API_KEY: dev-admin-api-key
+      LIVEKIT_URL: http://livekit:7880
+      LIVEKIT_API_KEY: devkey
+      LIVEKIT_API_SECRET: devsecret_must_be_at_least_32_characters_long
+      S3_RECORDING_BUCKET: call-center-recordings-dev
+      RUN_BACKGROUND_WORKER: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+
+volumes:
+  pgdata:

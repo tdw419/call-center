@@ -1,0 +1,2292 @@
+import asyncio
+import base64
+import binascii
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import secrets
+from typing import Any, Literal
+from uuid import UUID
+
+import asyncpg
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from call_center.auth import ActorClaims, get_actor, issue_actor_jwt, require_admin
+from call_center.config import Settings
+from call_center.livekit_client import LiveKitGateway
+from call_center.moderation import (
+    ALLOWED_FRAME_CONTENT_TYPES,
+    ModerationGateway,
+    build_moderation_gateway,
+    compute_frame_phash,
+)
+from call_center.routing import (
+    check_roulette_rate,
+    compute_effective_consent,
+    reap_expired_reservations,
+    run_asymmetric_match_tick,
+    run_symmetric_match_tick,
+)
+
+STATIC_DIR = Path(__file__).resolve().parents[2] / "static"
+
+
+def _initial_join_gate(join_gate_mode: str) -> tuple[str, bool]:
+    """Return (join_gate_status, peer_blurred) for a newly created session."""
+    if join_gate_mode == "disabled":
+        return "not_required", False
+    return "pending", True
+
+
+async def _background_routing_loop(app: FastAPI) -> None:
+    """Periodic routing + reservation reaper loop when RUN_BACKGROUND_WORKER=true."""
+    while True:
+        try:
+            async with app.state.pool.acquire() as conn:
+                ttl = app.state.settings.reservation_ttl_seconds
+                await run_asymmetric_match_tick(conn, reservation_ttl_seconds=ttl)
+                await run_symmetric_match_tick(conn, reservation_ttl_seconds=ttl)
+                await reap_expired_reservations(conn)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Keep background worker resilient across transient errors
+            pass
+        await asyncio.sleep(1.0)
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    livekit_gateway: LiveKitGateway | None = None,
+    moderation_gateway: ModerationGateway | None = None,
+) -> FastAPI:
+    cfg = settings or Settings.from_env()
+    lk_gw = livekit_gateway or LiveKitGateway(
+        cfg.livekit_url, cfg.livekit_api_key, cfg.livekit_api_secret
+    )
+    mod_gw = moderation_gateway or build_moderation_gateway(cfg)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.settings = cfg
+        app.state.livekit = lk_gw
+        app.state.moderation = mod_gw
+        app.state.pool = await asyncpg.create_pool(
+            cfg.database_url, min_size=2, max_size=20
+        )
+        worker_task = None
+        if cfg.run_background_worker:
+            worker_task = asyncio.create_task(_background_routing_loop(app))
+        try:
+            yield
+        finally:
+            if worker_task:
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except asyncio.CancelledError:
+                    pass
+            await app.state.pool.close()
+
+    app = FastAPI(
+        title="Dual-Mode Multi-Tenant Call Center & Roulette API",
+        lifespan=lifespan,
+    )
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/health")
+    async def health(request: Request):
+        async with request.app.state.pool.acquire() as conn:
+            val = await conn.fetchval("SELECT 1")
+        return {"status": "ok", "db": val == 1}
+
+    @app.get("/")
+    async def index():
+        index_path = STATIC_DIR / "index.html"
+        if not index_path.exists():
+            return {"service": "call-center", "docs": "/docs"}
+        return FileResponse(index_path)
+
+    # ---------- 1. Public Random Provisioning & Enqueue ----------
+
+    class PublicRegisterRequest(BaseModel):
+        device_token: str = Field(..., min_length=8)
+        display_name: str = Field(default="Guest", max_length=64)
+        age_verified_18: bool
+
+    @app.post("/v1/public/register")
+    async def public_register(body: PublicRegisterRequest, request: Request):
+        if not body.age_verified_18:
+            raise HTTPException(403, "Must confirm age 18+ for Public Random Chat")
+
+        device_hash = hashlib.sha256(body.device_token.encode()).digest()
+        async with request.app.state.pool.acquire() as conn:
+            public_tenant_id = await conn.fetchval(
+                "SELECT id FROM tenants WHERE tenant_type = 'public_pool' LIMIT 1"
+            )
+            if not public_tenant_id:
+                raise HTTPException(503, "Public random pool is not configured")
+
+            user = await conn.fetchrow(
+                """
+                INSERT INTO public_users (device_hash, display_name, age_verified_18)
+                VALUES ($1, $2, TRUE)
+                ON CONFLICT (device_hash)
+                DO UPDATE SET
+                    display_name = EXCLUDED.display_name,
+                    age_verified_18 = TRUE,
+                    last_seen_at = NOW()
+                RETURNING id, display_name, reputation_score, strike_count,
+                          cooldown_until, banned_at
+                """,
+                device_hash,
+                body.display_name,
+            )
+
+        if user["banned_at"] is not None:
+            raise HTTPException(403, "Device is banned from Public Random Chat")
+
+        token = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=public_tenant_id,
+                user_id=user["id"],
+                identity=f"pub_{user['id']}",
+                role="public_user",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "user_id": str(user["id"]),
+            "tenant_id": str(public_tenant_id),
+            "reputation_score": user["reputation_score"],
+            "access_token": token,
+        }
+
+    class PublicEnqueueRequest(BaseModel):
+        queue_name: str = "public-random"
+        topics: list[str] = Field(default_factory=list, max_length=5)
+
+    @app.post("/v1/public/enqueue")
+    async def public_enqueue(
+        body: PublicEnqueueRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role != "public_user" or not actor.user_id:
+            raise HTTPException(403, "Requires public_user token from /v1/public/register")
+
+        clean_topics = [t.strip().lower()[:32] for t in body.topics if t.strip()]
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            user = await conn.fetchrow(
+                """
+                SELECT id, age_verified_18, banned_at, cooldown_until
+                FROM public_users
+                WHERE id = $1
+                """,
+                actor.user_id,
+            )
+            if not user or not user["age_verified_18"]:
+                raise HTTPException(403, "Unverified public user")
+            if user["banned_at"] is not None:
+                raise HTTPException(403, "Account is banned")
+            if user["cooldown_until"] and user["cooldown_until"] > datetime.now(timezone.utc):
+                raise HTTPException(429, "Account is in moderation cooldown")
+
+            # Sliding-window skip/ticket flood gate (blueprint §2)
+            if not await check_roulette_rate(
+                conn,
+                tenant_id=actor.tenant_id,
+                requester_id=actor.user_id,
+                max_sessions=request.app.state.settings.roulette_rate_max_sessions,
+                window_seconds=request.app.state.settings.roulette_rate_window_seconds,
+            ):
+                raise HTTPException(
+                    429,
+                    "Roulette rate limit: too many queue tickets; slow down",
+                )
+
+            q = await conn.fetchrow(
+                """
+                SELECT q.id, q.tenant_id, q.initial_mode, q.join_gate_mode, rp.recording_mode
+                FROM queues q
+                JOIN tenants t ON t.id = q.tenant_id
+                JOIN retention_policies rp
+                  ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+                WHERE q.tenant_id = $1
+                  AND t.tenant_type = 'public_pool'
+                  AND q.name = $2
+                  AND q.matching_mode = 'symmetric_random'
+                """,
+                actor.tenant_id,
+                body.queue_name,
+            )
+            if not q:
+                raise HTTPException(404, "Public random queue not found")
+
+            consent_status = (
+                "not_required" if q["recording_mode"] == "disabled" else "pending"
+            )
+            join_gate_status, peer_blurred = _initial_join_gate(q["join_gate_mode"])
+            session = await conn.fetchrow(
+                """
+                INSERT INTO sessions (
+                    tenant_id, queue_id, requester_id, topics,
+                    caller_consent_status, agent_consent_status, consent_status,
+                    join_gate_status, peer_blurred
+                )
+                VALUES ($1, $2, $3, $4, $5, 'not_required', $5, $6, $7)
+                RETURNING id, state, consent_status, join_gate_status, peer_blurred
+                """,
+                q["tenant_id"],
+                q["id"],
+                actor.user_id,
+                clean_topics,
+                consent_status,
+                join_gate_status,
+                peer_blurred,
+            )
+
+        session_jwt = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=q["tenant_id"],
+                session_id=session["id"],
+                user_id=actor.user_id,
+                identity=f"caller_{session['id']}",
+                role="caller",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "session_id": str(session["id"]),
+            "session_token": session_jwt,
+            "state": session["state"],
+            "initial_mode": q["initial_mode"],
+            "join_gate_mode": q["join_gate_mode"],
+            "join_gate_status": session["join_gate_status"],
+            "peer_blurred": session["peer_blurred"],
+            "topics": clean_topics,
+        }
+
+    # ---------- 2. Company Employee Auth & Enqueue (Company Random / Internal Support) ----------
+
+    class IssueEmployeeTokenRequest(BaseModel):
+        user_id: UUID
+        display_name: str
+        department: str = "general"
+
+    @app.post(
+        "/v1/tenants/{tenant_id}/employees/token",
+        dependencies=[Depends(require_admin)],
+    )
+    async def issue_employee_token(
+        tenant_id: UUID,
+        body: IssueEmployeeTokenRequest,
+        request: Request,
+    ):
+        async with request.app.state.pool.acquire() as conn:
+            t = await conn.fetchrow(
+                "SELECT id, tenant_type FROM tenants WHERE id = $1 AND tenant_type = 'company'",
+                tenant_id,
+            )
+            if not t:
+                raise HTTPException(404, "Company tenant not found")
+
+        tok = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=tenant_id,
+                user_id=body.user_id,
+                identity=f"emp_{body.user_id}",
+                role="employee",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {"employee_token": tok, "tenant_id": str(tenant_id)}
+
+    class CompanyEnqueueRequest(BaseModel):
+        queue_name: str
+        department: str = "general"
+        context: dict[str, Any] = Field(default_factory=dict)
+
+    @app.post("/v1/company/enqueue")
+    async def company_enqueue(
+        body: CompanyEnqueueRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role != "employee" or not actor.user_id:
+            raise HTTPException(403, "Requires verified company employee token")
+
+        ctx = {**body.context, "department": body.department}
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            q = await conn.fetchrow(
+                """
+                SELECT q.id, q.tenant_id, q.matching_mode, q.initial_mode, q.join_gate_mode,
+                       rp.recording_mode, rp.disclosure_version, rp.disclosure_text
+                FROM queues q
+                JOIN tenants t ON t.id = q.tenant_id
+                JOIN retention_policies rp
+                  ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+                WHERE q.tenant_id = $1
+                  AND t.tenant_type = 'company'
+                  AND q.name = $2
+                """,
+                actor.tenant_id,
+                body.queue_name,
+            )
+            if not q:
+                raise HTTPException(404, "Company queue not found")
+
+            caller_consent = (
+                "not_required" if q["recording_mode"] == "disabled" else "pending"
+            )
+            join_gate_status, peer_blurred = _initial_join_gate(q["join_gate_mode"])
+            session = await conn.fetchrow(
+                """
+                INSERT INTO sessions (
+                    tenant_id, queue_id, requester_id, context,
+                    caller_consent_status, agent_consent_status, consent_status,
+                    join_gate_status, peer_blurred
+                )
+                VALUES ($1, $2, $3, $4::jsonb, $5, 'not_required', $5, $6, $7)
+                RETURNING id, state, consent_status, join_gate_status, peer_blurred
+                """,
+                q["tenant_id"],
+                q["id"],
+                actor.user_id,
+                json.dumps(ctx),
+                caller_consent,
+                join_gate_status,
+                peer_blurred,
+            )
+
+        session_jwt = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=q["tenant_id"],
+                session_id=session["id"],
+                user_id=actor.user_id,
+                identity=f"caller_{session['id']}",
+                role="caller",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "session_id": str(session["id"]),
+            "session_token": session_jwt,
+            "state": session["state"],
+            "matching_mode": q["matching_mode"],
+            "initial_mode": q["initial_mode"],
+            "join_gate_mode": q["join_gate_mode"],
+            "join_gate_status": session["join_gate_status"],
+            "peer_blurred": session["peer_blurred"],
+            "consent_status": session["consent_status"],
+            "disclosure": (
+                {
+                    "version": q["disclosure_version"],
+                    "text": q["disclosure_text"],
+                }
+                if q["recording_mode"] != "disabled"
+                else None
+            ),
+        }
+
+    # ---------- 3. Anonymous Signed Caller Links (External Support / Onboarding) ----------
+
+    class CreateInviteRequest(BaseModel):
+        tenant_id: UUID
+        queue_name: str
+        context: dict[str, Any] = Field(default_factory=dict)
+        max_uses: int = 1
+        expires_in_minutes: int = 60
+
+    @app.post("/v1/invites", dependencies=[Depends(require_admin)])
+    async def create_invite(body: CreateInviteRequest, request: Request):
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode()).digest()
+
+        async with request.app.state.pool.acquire() as conn:
+            q_id = await conn.fetchval(
+                "SELECT id FROM queues WHERE tenant_id = $1 AND name = $2",
+                body.tenant_id,
+                body.queue_name,
+            )
+            if not q_id:
+                raise HTTPException(404, "Queue not found for tenant")
+
+            inv_id = await conn.fetchval(
+                """
+                INSERT INTO caller_invites
+                  (tenant_id, queue_id, token_hash, context, max_uses, expires_at)
+                VALUES ($1, $2, $3, $4::jsonb, $5, NOW() + make_interval(mins => $6))
+                RETURNING id
+                """,
+                body.tenant_id,
+                q_id,
+                token_hash,
+                json.dumps(body.context),
+                body.max_uses,
+                body.expires_in_minutes,
+            )
+        return {"invite_id": str(inv_id), "invite_token": raw_token}
+
+    class RedeemInviteRequest(BaseModel):
+        token: str
+
+    @app.post("/v1/invites/redeem")
+    async def redeem_caller_invite(body: RedeemInviteRequest, request: Request):
+        token_hash = hashlib.sha256(body.token.encode()).digest()
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            invite = await conn.fetchrow(
+                """
+                UPDATE caller_invites
+                SET uses_count = uses_count + 1
+                WHERE token_hash = $1
+                  AND revoked_at IS NULL
+                  AND expires_at > NOW()
+                  AND uses_count < max_uses
+                RETURNING id, tenant_id, queue_id, context
+                """,
+                token_hash,
+            )
+            if not invite:
+                raise HTTPException(401, "Invite link is invalid, expired, or already used")
+
+            policy = await conn.fetchrow(
+                """
+                SELECT q.initial_mode, q.join_gate_mode,
+                       rp.recording_mode, rp.disclosure_version, rp.disclosure_text
+                FROM queues q
+                JOIN retention_policies rp
+                  ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+                WHERE q.tenant_id = $1 AND q.id = $2
+                """,
+                invite["tenant_id"],
+                invite["queue_id"],
+            )
+            caller_consent = (
+                "not_required" if policy["recording_mode"] == "disabled" else "pending"
+            )
+            join_gate_status, peer_blurred = _initial_join_gate(policy["join_gate_mode"])
+            session = await conn.fetchrow(
+                """
+                INSERT INTO sessions (
+                    tenant_id, queue_id, invite_id, context,
+                    caller_consent_status, agent_consent_status, consent_status,
+                    join_gate_status, peer_blurred
+                )
+                VALUES ($1, $2, $3, $4, $5, 'not_required', $5, $6, $7)
+                RETURNING id, state, consent_status, join_gate_status, peer_blurred
+                """,
+                invite["tenant_id"],
+                invite["queue_id"],
+                invite["id"],
+                invite["context"],
+                caller_consent,
+                join_gate_status,
+                peer_blurred,
+            )
+
+        caller_jwt = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=invite["tenant_id"],
+                session_id=session["id"],
+                identity=f"caller_{session['id']}",
+                role="caller",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "session_id": str(session["id"]),
+            "session_token": caller_jwt,
+            "state": session["state"],
+            "initial_mode": policy["initial_mode"],
+            "join_gate_mode": policy["join_gate_mode"],
+            "join_gate_status": session["join_gate_status"],
+            "peer_blurred": session["peer_blurred"],
+            "consent_status": session["consent_status"],
+            "recording_mode": policy["recording_mode"],
+            "disclosure": (
+                {
+                    "version": policy["disclosure_version"],
+                    "text": policy["disclosure_text"],
+                }
+                if policy["recording_mode"] != "disabled"
+                else None
+            ),
+        }
+
+    # ---------- 4. Agent & Supervisor Token Issuance ----------
+
+    class AgentTokenRequest(BaseModel):
+        set_status: Literal["idle", "offline"] | None = None
+
+    @app.post(
+        "/v1/tenants/{tenant_id}/agents/{agent_id}/token",
+        dependencies=[Depends(require_admin)],
+    )
+    async def issue_agent_token(
+        tenant_id: UUID,
+        agent_id: UUID,
+        body: AgentTokenRequest,
+        request: Request,
+    ):
+        async with request.app.state.pool.acquire() as conn:
+            agent = await conn.fetchrow(
+                "SELECT id, user_id, display_name, status FROM agents WHERE tenant_id = $1 AND id = $2",
+                tenant_id,
+                agent_id,
+            )
+            if not agent:
+                raise HTTPException(404, "Agent not found for tenant")
+            if body.set_status:
+                await conn.execute(
+                    "UPDATE agents SET status = $1 WHERE tenant_id = $2 AND id = $3",
+                    body.set_status,
+                    tenant_id,
+                    agent_id,
+                )
+
+        tok = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=tenant_id,
+                agent_id=agent["id"],
+                user_id=agent["user_id"],
+                identity=f"agent_{agent['id']}",
+                role="agent",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {"agent_token": tok, "identity": f"agent_{agent['id']}"}
+
+    @app.post(
+        "/v1/tenants/{tenant_id}/supervisors/{supervisor_id}/token",
+        dependencies=[Depends(require_admin)],
+    )
+    async def issue_supervisor_token(
+        tenant_id: UUID,
+        supervisor_id: UUID,
+        request: Request,
+    ):
+        """Issues a scoped supervisor JWT for QA listen/whisper/barge-in."""
+        async with request.app.state.pool.acquire() as conn:
+            sup = await conn.fetchrow(
+                """
+                SELECT id, user_id, display_name, can_barge, active
+                FROM supervisors
+                WHERE tenant_id = $1 AND id = $2 AND active = TRUE
+                """,
+                tenant_id,
+                supervisor_id,
+            )
+            if not sup:
+                raise HTTPException(404, "Active supervisor not found for tenant")
+
+        tok = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=tenant_id,
+                supervisor_id=sup["id"],
+                user_id=sup["user_id"],
+                identity=f"sup_{sup['id']}",
+                role="supervisor",
+            ),
+            request.app.state.settings.app_jwt_secret,
+            ttl_minutes=60,
+        )
+        return {
+            "supervisor_token": tok,
+            "identity": f"sup_{sup['id']}",
+            "can_barge": sup["can_barge"],
+        }
+
+    # ---------- 5. Two-Party Recording Consent Capture ----------
+
+    class ConsentRequest(BaseModel):
+        disclosure_version: str
+        granted: bool
+
+    @app.post("/v1/sessions/{session_id}/consent")
+    async def record_consent(
+        session_id: UUID,
+        body: ConsentRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role not in ("caller", "agent"):
+            raise HTTPException(403, "Only caller or agent can record session consent")
+        if actor.role == "caller" and actor.session_id != session_id:
+            raise HTTPException(403, "Token not scoped to this session")
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                SELECT s.id, s.tenant_id, s.agent_id, s.state,
+                       s.caller_consent_status, s.agent_consent_status,
+                       rp.recording_mode, rp.require_agent_consent, rp.disclosure_version
+                FROM sessions s
+                JOIN queues q
+                  ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                JOIN retention_policies rp
+                  ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+                WHERE s.tenant_id = $1 AND s.id = $2
+                FOR UPDATE OF s
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+            if not row:
+                raise HTTPException(404, "Session not found")
+            if actor.role == "agent" and row["agent_id"] != actor.agent_id:
+                raise HTTPException(403, "Agent not assigned to this session")
+            if body.disclosure_version != row["disclosure_version"]:
+                raise HTTPException(409, "Outdated disclosure version; refresh banner")
+
+            await conn.execute(
+                """
+                INSERT INTO session_consents
+                  (tenant_id, session_id, actor_role, actor_identity,
+                   disclosure_version, granted, ip_address, user_agent)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                """,
+                actor.tenant_id,
+                session_id,
+                actor.role,
+                actor.identity,
+                body.disclosure_version,
+                body.granted,
+                request.client.host if request.client else None,
+                request.headers.get("user-agent"),
+            )
+
+            decision = "granted" if body.granted else "declined"
+            caller_status = (
+                decision if actor.role == "caller" else row["caller_consent_status"]
+            )
+            agent_status = (
+                decision if actor.role == "agent" else row["agent_consent_status"]
+            )
+
+            effective_consent, recording_enabled = compute_effective_consent(
+                recording_mode=row["recording_mode"],
+                require_agent_consent=row["require_agent_consent"],
+                caller_status=caller_status,
+                agent_status=agent_status,
+            )
+
+            if effective_consent == "declined" and row["recording_mode"] == "required_or_abort":
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET caller_consent_status = $1,
+                        agent_consent_status = $2,
+                        consent_status = 'declined',
+                        recording_enabled = FALSE,
+                        state = 'abandoned',
+                        reserved_until = NULL,
+                        ended_at = NOW()
+                    WHERE tenant_id = $3 AND id = $4
+                    """,
+                    caller_status,
+                    agent_status,
+                    actor.tenant_id,
+                    session_id,
+                )
+                if row["agent_id"]:
+                    await conn.execute(
+                        """
+                        UPDATE agents
+                        SET active_sessions = GREATEST(active_sessions - 1, 0),
+                            status = CASE
+                                WHEN GREATEST(active_sessions - 1, 0) = 0 AND status != 'offline' THEN 'idle'
+                                ELSE status
+                            END
+                        WHERE tenant_id = $1 AND id = $2
+                        """,
+                        actor.tenant_id,
+                        row["agent_id"],
+                    )
+                return {
+                    "status": "abandoned",
+                    "reason": "recording_required",
+                    "consent_status": "declined",
+                }
+
+            await conn.execute(
+                """
+                UPDATE sessions
+                SET caller_consent_status = $1,
+                    agent_consent_status = $2,
+                    consent_status = $3,
+                    recording_enabled = $4
+                WHERE tenant_id = $5 AND id = $6
+                """,
+                caller_status,
+                agent_status,
+                effective_consent,
+                recording_enabled,
+                actor.tenant_id,
+                session_id,
+            )
+
+        return {
+            "status": "recorded",
+            "caller_consent_status": caller_status,
+            "agent_consent_status": agent_status,
+            "consent_status": effective_consent,
+            "recording_enabled": recording_enabled,
+        }
+
+    # ---------- 6. Consent-Gated, Symmetric-Aware LiveKit Token Minting ----------
+
+    @app.post("/v1/sessions/{session_id}/token")
+    async def mint_livekit_token(
+        session_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            s = await conn.fetchrow(
+                """
+                SELECT s.id, s.tenant_id, s.agent_id, s.peer_session_id,
+                       s.state, s.room_name, s.caller_consent_status,
+                       s.agent_consent_status, s.consent_status, s.video_escalated,
+                       s.join_gate_status, s.peer_blurred,
+                       q.matching_mode, q.initial_mode, q.join_gate_mode,
+                       rp.recording_mode, rp.require_agent_consent
+                FROM sessions s
+                JOIN queues q
+                  ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                JOIN retention_policies rp
+                  ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+                WHERE s.tenant_id = $1 AND s.id = $2
+                FOR UPDATE OF s
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+            if not s:
+                raise HTTPException(404, "Session not found")
+            if actor.role == "caller" and actor.session_id != session_id:
+                raise HTTPException(403, "Wrong session")
+            if actor.role == "agent" and s["agent_id"] != actor.agent_id:
+                raise HTTPException(403, "Agent not assigned")
+            if actor.role not in ("caller", "agent", "supervisor"):
+                raise HTTPException(403, "Role cannot join a media room")
+            if s["state"] not in ("matched", "connecting", "active") or not s["room_name"]:
+                raise HTTPException(409, f"Session not joinable in state '{s['state']}'")
+
+            # Pre-match / blur-overlay join gate defense-in-depth (blueprint §4)
+            if actor.role == "caller" and s["join_gate_mode"] == "pre_match":
+                if s["join_gate_status"] != "passed":
+                    raise HTTPException(
+                        412,
+                        "Pre-match join gate check must pass before joining",
+                    )
+            elif actor.role == "caller" and s["join_gate_mode"] == "blur_overlay":
+                if s["join_gate_status"] in ("rejected", "review"):
+                    raise HTTPException(
+                        403,
+                        "Session did not pass join gate moderation",
+                    )
+
+            # Two-party consent gate before any LiveKit JWT leaves the server
+            if actor.role == "caller" and s["recording_mode"] != "disabled":
+                if s["caller_consent_status"] == "pending":
+                    raise HTTPException(
+                        412,
+                        "Recording consent disclosure must be answered before joining",
+                    )
+                if (
+                    s["recording_mode"] == "required_or_abort"
+                    and s["caller_consent_status"] != "granted"
+                ):
+                    raise HTTPException(403, "Recording consent is mandatory for this queue")
+
+            if (
+                actor.role == "agent"
+                and s["recording_mode"] != "disabled"
+                and s["require_agent_consent"]
+            ):
+                if s["agent_consent_status"] == "pending":
+                    raise HTTPException(
+                        412,
+                        "Agent recording consent must be recorded before joining",
+                    )
+                if (
+                    s["recording_mode"] == "required_or_abort"
+                    and s["agent_consent_status"] != "granted"
+                ):
+                    raise HTTPException(403, "Agent recording consent is mandatory for this queue")
+
+            # CRITICAL FIX #1: Clear reservation timer for BOTH asymmetric agents AND symmetric peers!
+            if (
+                s["matching_mode"] == "asymmetric_agent"
+                and actor.role == "agent"
+                and s["state"] == "matched"
+            ):
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = 'connecting',
+                        claimed_at = NOW(),
+                        reserved_until = NULL
+                    WHERE tenant_id = $1 AND id = $2
+                    """,
+                    actor.tenant_id,
+                    session_id,
+                )
+                await conn.execute(
+                    "UPDATE agents SET status = 'busy' WHERE tenant_id = $1 AND id = $2",
+                    actor.tenant_id,
+                    actor.agent_id,
+                )
+            elif (
+                s["matching_mode"] == "symmetric_random"
+                and actor.role == "caller"
+                and s["state"] == "matched"
+            ):
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = 'connecting',
+                        claimed_at = NOW(),
+                        reserved_until = NULL
+                    WHERE tenant_id = $1 AND id = $2
+                    """,
+                    actor.tenant_id,
+                    session_id,
+                )
+
+        # Least-privilege SFU VideoGrants (withhold media publish while peer_blurred)
+        if actor.role == "supervisor":
+            lk_jwt = request.app.state.livekit.mint_token(
+                identity=actor.identity,
+                room_name=s["room_name"],
+                can_publish=False,
+                can_subscribe=True,
+                can_publish_data=True,
+                hidden=True,
+            )
+        elif s["peer_blurred"] or (s["initial_mode"] == "chat" and not s["video_escalated"]):
+            lk_jwt = request.app.state.livekit.mint_token(
+                identity=actor.identity,
+                room_name=s["room_name"],
+                can_publish=False,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        elif s["initial_mode"] == "audio" and not s["video_escalated"]:
+            lk_jwt = request.app.state.livekit.mint_token(
+                identity=actor.identity,
+                room_name=s["room_name"],
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+                can_publish_sources=["microphone"],
+            )
+        else:
+            lk_jwt = request.app.state.livekit.mint_token(
+                identity=actor.identity,
+                room_name=s["room_name"],
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+                can_publish_sources=["microphone", "camera", "screen_share"],
+            )
+
+        return {
+            "livekit_url": request.app.state.settings.livekit_url,
+            "room_name": s["room_name"],
+            "token": lk_jwt,
+            "initial_mode": s["initial_mode"],
+            "video_escalated": s["video_escalated"],
+            "join_gate_status": s["join_gate_status"],
+            "peer_blurred": s["peer_blurred"],
+        }
+
+    # ---------- 6b. Pre-Match / Blur-Overlay Join Gate (Blueprint §4 & §7 Phase 1) ----------
+
+    class JoinGateRequest(BaseModel):
+        frame_b64: str = Field(..., min_length=4)
+        content_type: str = "image/png"
+
+    class AdminJoinGateRequest(JoinGateRequest):
+        stage: Literal["join_gate", "periodic", "burst_escalated", "report_triggered"] = "join_gate"
+
+    async def _execute_join_gate(
+        *,
+        request: Request,
+        session_id: UUID,
+        tenant_id: UUID | None,
+        frame_b64: str,
+        content_type: str,
+        stage: str = "join_gate",
+    ) -> dict[str, Any] | JSONResponse:
+        if content_type not in ALLOWED_FRAME_CONTENT_TYPES:
+            raise HTTPException(
+                400,
+                f"Unsupported frame content_type '{content_type}'; expected png, jpeg, or webp",
+            )
+        try:
+            raw_bytes = base64.b64decode(frame_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(400, "Invalid base64 frame payload") from exc
+
+        max_bytes = request.app.state.settings.join_gate_max_frame_bytes
+        if not raw_bytes or len(raw_bytes) > max_bytes:
+            raise HTTPException(
+                400,
+                f"Frame payload must be between 1 and {max_bytes} bytes",
+            )
+
+        # Pre-check session state before calling moderation provider (avoid wasted API calls)
+        async with request.app.state.pool.acquire() as conn:
+            if tenant_id is not None:
+                pre = await conn.fetchrow(
+                    """
+                    SELECT s.id, s.tenant_id, s.state, s.join_gate_status
+                    FROM sessions s
+                    WHERE s.tenant_id = $1 AND s.id = $2
+                    """,
+                    tenant_id,
+                    session_id,
+                )
+            else:
+                pre = await conn.fetchrow(
+                    "SELECT id, tenant_id, state, join_gate_status FROM sessions WHERE id = $1",
+                    session_id,
+                )
+            if not pre:
+                raise HTTPException(404, "Session not found")
+            if pre["join_gate_status"] == "rejected":
+                raise HTTPException(403, "Session already rejected by join gate")
+            if pre["state"] not in ("queued", "matched", "connecting", "active"):
+                raise HTTPException(409, f"Session cannot run join gate in state '{pre['state']}'")
+
+            resolved_tenant_id = pre["tenant_id"]
+            assessment = await request.app.state.moderation.evaluate_join_frame(
+                conn,
+                frame_bytes=raw_bytes,
+                content_type=content_type,
+            )
+
+        room_to_delete: str | None = None
+        identities_to_upgrade: list[str] = []
+        upgrade_room_name: str = ""
+        incident_id: UUID | None = None
+        peer_blurred_out: bool = True
+        waiting_for_peer: bool = False
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            s = await conn.fetchrow(
+                """
+                SELECT s.id, s.tenant_id, s.queue_id, s.requester_id, s.peer_session_id,
+                       s.state, s.room_name, s.video_opt_in, s.video_escalated,
+                       s.join_gate_status, s.peer_blurred,
+                       q.matching_mode, q.initial_mode, q.join_gate_mode
+                FROM sessions s
+                JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                WHERE s.tenant_id = $1 AND s.id = $2
+                FOR UPDATE OF s
+                """,
+                resolved_tenant_id,
+                session_id,
+            )
+            if not s:
+                raise HTTPException(404, "Session not found")
+            if s["state"] not in ("queued", "matched", "connecting", "active"):
+                raise HTTPException(409, f"Session ended during join gate ('{s['state']}')")
+
+            check_id = await conn.fetchval(
+                """
+                INSERT INTO moderation_checks (
+                    tenant_id, session_id, user_id, stage, provider,
+                    frame_sha256, frame_phash, decision, nsfw_score,
+                    violence_score, matched_csam_hash_id, labels, latency_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
+                RETURNING id
+                """,
+                s["tenant_id"],
+                s["id"],
+                s["requester_id"],
+                stage,
+                assessment.provider,
+                assessment.frame_sha256,
+                assessment.frame_phash,
+                assessment.decision,
+                assessment.nsfw_score,
+                assessment.violence_score,
+                assessment.matched_csam_hash_id,
+                json.dumps(assessment.labels),
+                assessment.latency_ms,
+            )
+
+            if assessment.decision == "pass":
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET join_gate_status = 'passed',
+                        join_gate_checked_at = NOW()
+                    WHERE tenant_id = $1 AND id = $2
+                    """,
+                    s["tenant_id"],
+                    s["id"],
+                )
+                if s["peer_session_id"]:
+                    peer = await conn.fetchrow(
+                        """
+                        SELECT id, join_gate_status, video_opt_in, video_escalated
+                        FROM sessions
+                        WHERE tenant_id = $1 AND id = $2
+                        FOR UPDATE
+                        """,
+                        s["tenant_id"],
+                        s["peer_session_id"],
+                    )
+                    if peer and peer["join_gate_status"] in ("passed", "not_required"):
+                        peer_blurred_out = False
+                        should_escalate = (
+                            s["initial_mode"] == "video"
+                            or s["video_escalated"]
+                            or (s["video_opt_in"] and peer["video_opt_in"])
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE sessions
+                            SET peer_blurred = FALSE,
+                                video_escalated = CASE WHEN $4 THEN TRUE ELSE video_escalated END
+                            WHERE tenant_id = $1 AND id IN ($2, $3)
+                            """,
+                            s["tenant_id"],
+                            s["id"],
+                            peer["id"],
+                            should_escalate,
+                        )
+                        if should_escalate and s["room_name"]:
+                            upgrade_room_name = s["room_name"]
+                            identities_to_upgrade = [
+                                f"caller_{s['id']}",
+                                f"caller_{peer['id']}",
+                            ]
+                    else:
+                        peer_blurred_out = True
+                        waiting_for_peer = True
+                else:
+                    # Passed while still queued; remains blurred until paired with another passed peer
+                    peer_blurred_out = s["join_gate_mode"] != "disabled"
+
+            elif assessment.decision == "review":
+                peer_blurred_out = True
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET join_gate_status = 'review',
+                        join_gate_checked_at = NOW(),
+                        peer_blurred = TRUE
+                    WHERE tenant_id = $1 AND id = $2
+                    """,
+                    s["tenant_id"],
+                    s["id"],
+                )
+                incident_id = await conn.fetchval(
+                    """
+                    INSERT INTO moderation_incidents (
+                        tenant_id, session_id, check_id, user_id,
+                        incident_type, severity, escalation_status,
+                        evidence_sha256, evidence_metadata, enforcement_action,
+                        retention_expires_at
+                    )
+                    VALUES (
+                        $1, $2, $3, $4,
+                        'borderline_review', 'medium', 'pending_human_review',
+                        $5, $6::jsonb, 'hold_blurred',
+                        NOW() + INTERVAL '30 days'
+                    )
+                    RETURNING id
+                    """,
+                    s["tenant_id"],
+                    s["id"],
+                    check_id,
+                    s["requester_id"],
+                    assessment.frame_sha256,
+                    json.dumps(
+                        {
+                            "provider": assessment.provider,
+                            "nsfw_score": assessment.nsfw_score,
+                            "violence_score": assessment.violence_score,
+                            "labels": assessment.labels,
+                            "raw_summary": assessment.raw_summary,
+                            "ip_address": request.client.host if request.client else None,
+                            "user_agent": request.headers.get("user-agent"),
+                        }
+                    ),
+                )
+
+            else:
+                # Reject or CSAM hash match: immediately sever, rescue peer, preserve evidence, enforce
+                peer_blurred_out = True
+                room_to_delete = s["room_name"]
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET join_gate_status = 'rejected',
+                        join_gate_checked_at = NOW(),
+                        peer_blurred = TRUE,
+                        state = 'abandoned',
+                        room_name = NULL,
+                        peer_session_id = NULL,
+                        reserved_until = NULL,
+                        ended_at = NOW()
+                    WHERE tenant_id = $1 AND id = $2
+                    """,
+                    s["tenant_id"],
+                    s["id"],
+                )
+
+                peer_rescued = False
+                if s["peer_session_id"]:
+                    rescued_id = await conn.fetchval(
+                        """
+                        UPDATE sessions
+                        SET state = 'queued',
+                            peer_session_id = NULL,
+                            room_name = NULL,
+                            matched_at = NULL,
+                            claimed_at = NULL,
+                            reserved_until = NULL,
+                            video_opt_in = FALSE,
+                            video_escalated = FALSE,
+                            peer_blurred = (join_gate_status != 'not_required')
+                        WHERE tenant_id = $1
+                          AND id = $2
+                          AND state IN ('matched', 'connecting', 'active')
+                        RETURNING id
+                        """,
+                        s["tenant_id"],
+                        s["peer_session_id"],
+                    )
+                    peer_rescued = rescued_id is not None
+
+                if assessment.decision == "csam_match":
+                    incident_type = "csam_hash_match"
+                    severity = "critical"
+                    escalation_status = "pending_ncmec_report"
+                    enforcement_action = "permanent_ban_csam"
+                    retention_days = 90
+                    if s["requester_id"]:
+                        await conn.execute(
+                            """
+                            UPDATE public_users
+                            SET strike_count = strike_count + 3,
+                                reputation_score = 0,
+                                banned_at = COALESCE(banned_at, NOW())
+                            WHERE id = $1
+                            """,
+                            s["requester_id"],
+                        )
+                else:
+                    incident_type = (
+                        "violence_violation"
+                        if assessment.violence_score > assessment.nsfw_score
+                        else "nsfw_violation"
+                    )
+                    severity = "high"
+                    escalation_status = "auto_enforced"
+                    enforcement_action = "strike_and_cooldown"
+                    retention_days = 30
+                    if s["requester_id"]:
+                        await conn.execute(
+                            """
+                            UPDATE public_users
+                            SET strike_count = strike_count + 1,
+                                reputation_score = GREATEST(reputation_score - 35, 0),
+                                cooldown_until = NOW() + INTERVAL '30 minutes',
+                                banned_at = CASE WHEN strike_count + 1 >= 3 THEN NOW() ELSE banned_at END
+                            WHERE id = $1
+                            """,
+                            s["requester_id"],
+                        )
+
+                incident_id = await conn.fetchval(
+                    """
+                    INSERT INTO moderation_incidents (
+                        tenant_id, session_id, check_id, user_id,
+                        incident_type, severity, escalation_status,
+                        evidence_sha256, evidence_metadata, enforcement_action,
+                        retention_expires_at
+                    )
+                    VALUES (
+                        $1, $2, $3, $4,
+                        $5, $6, $7,
+                        $8, $9::jsonb, $10,
+                        NOW() + make_interval(days => $11)
+                    )
+                    RETURNING id
+                    """,
+                    s["tenant_id"],
+                    s["id"],
+                    check_id,
+                    s["requester_id"],
+                    incident_type,
+                    severity,
+                    escalation_status,
+                    assessment.frame_sha256,
+                    json.dumps(
+                        {
+                            "provider": assessment.provider,
+                            "nsfw_score": assessment.nsfw_score,
+                            "violence_score": assessment.violence_score,
+                            "labels": assessment.labels,
+                            "matched_csam_hash_id": (
+                                str(assessment.matched_csam_hash_id)
+                                if assessment.matched_csam_hash_id
+                                else None
+                            ),
+                            "raw_summary": assessment.raw_summary,
+                            "room_name": room_to_delete,
+                            "peer_rescued": peer_rescued,
+                            "ip_address": request.client.host if request.client else None,
+                            "user_agent": request.headers.get("user-agent"),
+                        }
+                    ),
+                    enforcement_action,
+                    retention_days,
+                )
+
+        if room_to_delete:
+            try:
+                await request.app.state.livekit.delete_room(room_name=room_to_delete)
+            except Exception:
+                pass
+
+        for ident in identities_to_upgrade:
+            await request.app.state.livekit.update_participant_permissions(
+                room_name=upgrade_room_name,
+                identity=ident,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+                can_publish_sources=["microphone", "camera", "screen_share"],
+            )
+
+        if assessment.decision in ("reject", "csam_match"):
+            raise HTTPException(
+                403,
+                "Join gate rejected: content policy violation",
+            )
+
+        payload = {
+            "check_id": str(check_id),
+            "decision": assessment.decision,
+            "join_gate_status": "passed" if assessment.decision == "pass" else "review",
+            "peer_blurred": peer_blurred_out,
+            "waiting_for_peer": waiting_for_peer,
+            "provider": assessment.provider,
+            "nsfw_score": assessment.nsfw_score,
+            "violence_score": assessment.violence_score,
+            "labels": assessment.labels,
+            "upgraded_identities": identities_to_upgrade,
+        }
+        if incident_id is not None:
+            payload["incident_id"] = str(incident_id)
+        if assessment.decision == "review":
+            return JSONResponse(status_code=202, content=payload)
+        return payload
+
+    @app.post("/v1/sessions/{session_id}/join-gate")
+    async def submit_join_gate(
+        session_id: UUID,
+        body: JoinGateRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Client/browser T=0s join-gate snapshot submission before unblurring."""
+        if actor.role != "caller" or actor.session_id != session_id:
+            raise HTTPException(403, "Only the session caller can submit a join-gate frame")
+        return await _execute_join_gate(
+            request=request,
+            session_id=session_id,
+            tenant_id=actor.tenant_id,
+            frame_b64=body.frame_b64,
+            content_type=body.content_type,
+        )
+
+    @app.post(
+        "/v1/admin/sessions/{session_id}/join-gate",
+        dependencies=[Depends(require_admin)],
+    )
+    async def admin_submit_join_gate(
+        session_id: UUID,
+        body: AdminJoinGateRequest,
+        request: Request,
+    ):
+        """Server-side SFU frame-capture worker hook for join-gate or periodic moderation."""
+        return await _execute_join_gate(
+            request=request,
+            session_id=session_id,
+            tenant_id=None,
+            frame_b64=body.frame_b64,
+            content_type=body.content_type,
+            stage=body.stage,
+        )
+
+    # ---------- 6c. Admin Moderation: CSAM Hash Registry & Incident Queue ----------
+
+    class RegisterCsamHashRequest(BaseModel):
+        source: str = "ncmec_voluntary"
+        sha256_hex: str | None = None
+        phash: int | None = None
+        frame_b64: str | None = None
+        notes: str | None = None
+
+    @app.post(
+        "/v1/admin/moderation/csam-hashes",
+        dependencies=[Depends(require_admin)],
+    )
+    async def register_csam_hash(body: RegisterCsamHashRequest, request: Request):
+        sha256_bytes: bytes | None = None
+        phash_val: int | None = body.phash
+
+        if body.frame_b64:
+            try:
+                raw = base64.b64decode(body.frame_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(400, "Invalid frame_b64") from exc
+            sha256_bytes = hashlib.sha256(raw).digest()
+            if phash_val is None:
+                phash_val = compute_frame_phash(raw)
+
+        if body.sha256_hex:
+            try:
+                sha256_bytes = bytes.fromhex(body.sha256_hex)
+            except ValueError as exc:
+                raise HTTPException(400, "Invalid sha256_hex") from exc
+            if len(sha256_bytes) != 32:
+                raise HTTPException(400, "sha256_hex must be 64 hex chars (32 bytes)")
+
+        if sha256_bytes is None and phash_val is None:
+            raise HTTPException(400, "Provide sha256_hex, phash, or frame_b64")
+
+        async with request.app.state.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO csam_hashes (source, sha256, phash, notes)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (sha256)
+                DO UPDATE SET
+                    phash = COALESCE(EXCLUDED.phash, csam_hashes.phash),
+                    notes = COALESCE(EXCLUDED.notes, csam_hashes.notes),
+                    active = TRUE
+                RETURNING id, source, sha256, phash, active
+                """,
+                body.source,
+                sha256_bytes,
+                phash_val,
+                body.notes,
+            )
+        return {
+            "id": str(row["id"]),
+            "source": row["source"],
+            "sha256_hex": row["sha256"].hex() if row["sha256"] else None,
+            "phash": row["phash"],
+            "active": row["active"],
+        }
+
+    @app.get(
+        "/v1/admin/moderation/incidents",
+        dependencies=[Depends(require_admin)],
+    )
+    async def list_moderation_incidents(
+        request: Request,
+        escalation_status: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        async with request.app.state.pool.acquire() as conn:
+            if escalation_status:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, tenant_id, session_id, check_id, user_id,
+                           incident_type, severity, escalation_status,
+                           evidence_sha256, evidence_metadata, enforcement_action,
+                           reviewed_by, reviewed_at, retention_expires_at, created_at
+                    FROM moderation_incidents
+                    WHERE escalation_status = $1
+                    ORDER BY created_at DESC
+                    LIMIT $2
+                    """,
+                    escalation_status,
+                    limit,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, tenant_id, session_id, check_id, user_id,
+                           incident_type, severity, escalation_status,
+                           evidence_sha256, evidence_metadata, enforcement_action,
+                           reviewed_by, reviewed_at, retention_expires_at, created_at
+                    FROM moderation_incidents
+                    ORDER BY created_at DESC
+                    LIMIT $1
+                    """,
+                    limit,
+                )
+        return {
+            "incidents": [
+                {
+                    "id": str(r["id"]),
+                    "tenant_id": str(r["tenant_id"]),
+                    "session_id": str(r["session_id"]),
+                    "check_id": str(r["check_id"]),
+                    "user_id": str(r["user_id"]) if r["user_id"] else None,
+                    "incident_type": r["incident_type"],
+                    "severity": r["severity"],
+                    "escalation_status": r["escalation_status"],
+                    "evidence_sha256_hex": r["evidence_sha256"].hex(),
+                    "evidence_metadata": (
+                        json.loads(r["evidence_metadata"])
+                        if isinstance(r["evidence_metadata"], str)
+                        else r["evidence_metadata"]
+                    ),
+                    "enforcement_action": r["enforcement_action"],
+                    "reviewed_by": r["reviewed_by"],
+                    "reviewed_at": r["reviewed_at"].isoformat() if r["reviewed_at"] else None,
+                    "retention_expires_at": r["retention_expires_at"].isoformat(),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+        }
+
+    class ResolveIncidentRequest(BaseModel):
+        action: Literal["approve", "confirm_violation"]
+        reviewer: str = Field(default="trust-and-safety", max_length=128)
+
+    @app.post(
+        "/v1/admin/moderation/incidents/{incident_id}/resolve",
+        dependencies=[Depends(require_admin)],
+    )
+    async def resolve_moderation_incident(
+        incident_id: UUID,
+        body: ResolveIncidentRequest,
+        request: Request,
+    ):
+        room_to_delete: str | None = None
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            inc = await conn.fetchrow(
+                """
+                SELECT id, tenant_id, session_id, user_id, escalation_status
+                FROM moderation_incidents
+                WHERE id = $1
+                FOR UPDATE
+                """,
+                incident_id,
+            )
+            if not inc:
+                raise HTTPException(404, "Moderation incident not found")
+            if inc["escalation_status"] != "pending_human_review":
+                raise HTTPException(
+                    409,
+                    f"Incident cannot be resolved from status '{inc['escalation_status']}'",
+                )
+
+            s = await conn.fetchrow(
+                """
+                SELECT id, tenant_id, peer_session_id, room_name, state
+                FROM sessions
+                WHERE tenant_id = $1 AND id = $2
+                FOR UPDATE
+                """,
+                inc["tenant_id"],
+                inc["session_id"],
+            )
+
+            if body.action == "approve":
+                new_status = "resolved_approved"
+                await conn.execute(
+                    """
+                    UPDATE moderation_incidents
+                    SET escalation_status = $1,
+                        enforcement_action = 'human_approved',
+                        reviewed_by = $2,
+                        reviewed_at = NOW()
+                    WHERE id = $3
+                    """,
+                    new_status,
+                    body.reviewer,
+                    incident_id,
+                )
+                if s and s["state"] in ("queued", "matched", "connecting", "active"):
+                    await conn.execute(
+                        """
+                        UPDATE sessions
+                        SET join_gate_status = 'passed',
+                            join_gate_checked_at = NOW()
+                        WHERE tenant_id = $1 AND id = $2
+                        """,
+                        s["tenant_id"],
+                        s["id"],
+                    )
+                    if s["peer_session_id"]:
+                        peer_status = await conn.fetchval(
+                            """
+                            SELECT join_gate_status FROM sessions
+                            WHERE tenant_id = $1 AND id = $2
+                            """,
+                            s["tenant_id"],
+                            s["peer_session_id"],
+                        )
+                        if peer_status in ("passed", "not_required"):
+                            await conn.execute(
+                                """
+                                UPDATE sessions
+                                SET peer_blurred = FALSE
+                                WHERE tenant_id = $1 AND id IN ($2, $3)
+                                """,
+                                s["tenant_id"],
+                                s["id"],
+                                s["peer_session_id"],
+                            )
+            else:
+                new_status = "resolved_banned"
+                await conn.execute(
+                    """
+                    UPDATE moderation_incidents
+                    SET escalation_status = $1,
+                        enforcement_action = 'human_confirmed_strike',
+                        reviewed_by = $2,
+                        reviewed_at = NOW()
+                    WHERE id = $3
+                    """,
+                    new_status,
+                    body.reviewer,
+                    incident_id,
+                )
+                if s:
+                    room_to_delete = s["room_name"]
+                    await conn.execute(
+                        """
+                        UPDATE sessions
+                        SET join_gate_status = 'rejected',
+                            peer_blurred = TRUE,
+                            state = 'abandoned',
+                            room_name = NULL,
+                            peer_session_id = NULL,
+                            reserved_until = NULL,
+                            ended_at = NOW()
+                        WHERE tenant_id = $1 AND id = $2
+                        """,
+                        s["tenant_id"],
+                        s["id"],
+                    )
+                    if s["peer_session_id"]:
+                        await conn.execute(
+                            """
+                            UPDATE sessions
+                            SET state = 'queued',
+                                peer_session_id = NULL,
+                                room_name = NULL,
+                                matched_at = NULL,
+                                claimed_at = NULL,
+                                reserved_until = NULL,
+                                video_opt_in = FALSE,
+                                video_escalated = FALSE,
+                                peer_blurred = (join_gate_status != 'not_required')
+                            WHERE tenant_id = $1
+                              AND id = $2
+                              AND state IN ('matched', 'connecting', 'active')
+                            """,
+                            s["tenant_id"],
+                            s["peer_session_id"],
+                        )
+                if inc["user_id"]:
+                    await conn.execute(
+                        """
+                        UPDATE public_users
+                        SET strike_count = strike_count + 1,
+                            reputation_score = GREATEST(reputation_score - 35, 0),
+                            cooldown_until = NOW() + INTERVAL '30 minutes',
+                            banned_at = CASE WHEN strike_count + 1 >= 3 THEN NOW() ELSE banned_at END
+                        WHERE id = $1
+                        """,
+                        inc["user_id"],
+                    )
+
+        if room_to_delete:
+            try:
+                await request.app.state.livekit.delete_room(room_name=room_to_delete)
+            except Exception:
+                pass
+
+        return {
+            "incident_id": str(incident_id),
+            "escalation_status": new_status,
+            "action": body.action,
+        }
+
+    # ---------- 7. Two-Sided SFU Video Escalation (Asymmetric & Symmetric) ----------
+
+    @app.post("/v1/sessions/{session_id}/escalate-video")
+    async def escalate_to_video(
+        session_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """CRITICAL FIX #2: Upgrades SFU permissions for BOTH participants in the room."""
+        if actor.role != "caller" or actor.session_id != session_id:
+            raise HTTPException(403, "Only the session caller/peer can approve video escalation")
+
+        identities_to_upgrade: list[str] = []
+        room_name: str = ""
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            s = await conn.fetchrow(
+                """
+                SELECT s.id, s.tenant_id, s.agent_id, s.peer_session_id,
+                       s.state, s.room_name, s.join_gate_status, s.peer_blurred,
+                       q.matching_mode, q.join_gate_mode
+                FROM sessions s
+                JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                WHERE s.tenant_id = $1 AND s.id = $2
+                FOR UPDATE OF s
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+            if not s or s["state"] not in ("connecting", "active") or not s["room_name"]:
+                raise HTTPException(409, "Session not active or connecting")
+
+            if s["join_gate_mode"] != "disabled" and s["join_gate_status"] != "passed":
+                raise HTTPException(
+                    412,
+                    "Join gate check must pass before enabling video",
+                )
+
+            room_name = s["room_name"]
+
+            if s["matching_mode"] == "asymmetric_agent":
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET video_opt_in = TRUE, video_escalated = TRUE
+                    WHERE tenant_id = $1 AND id = $2
+                    """,
+                    actor.tenant_id,
+                    session_id,
+                )
+                identities_to_upgrade = [f"caller_{session_id}"]
+                if s["agent_id"]:
+                    identities_to_upgrade.append(f"agent_{s['agent_id']}")
+            else:
+                # Symmetric mutual video opt-in: require BOTH peers to opt in (and pass join gate)
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET video_opt_in = TRUE
+                    WHERE tenant_id = $1 AND id = $2
+                    """,
+                    actor.tenant_id,
+                    session_id,
+                )
+                peer = await conn.fetchrow(
+                    """
+                    SELECT id, video_opt_in, join_gate_status
+                    FROM sessions
+                    WHERE tenant_id = $1 AND id = $2
+                    FOR UPDATE
+                    """,
+                    actor.tenant_id,
+                    s["peer_session_id"],
+                )
+                if (
+                    not peer
+                    or not peer["video_opt_in"]
+                    or (
+                        s["join_gate_mode"] != "disabled"
+                        and peer["join_gate_status"] != "passed"
+                    )
+                ):
+                    return {
+                        "video_escalated": False,
+                        "waiting_for_peer": True,
+                        "peer_blurred": bool(s["peer_blurred"]),
+                        "upgraded_identities": [],
+                    }
+
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET video_escalated = TRUE,
+                        peer_blurred = FALSE
+                    WHERE tenant_id = $1 AND id IN ($2, $3)
+                    """,
+                    actor.tenant_id,
+                    session_id,
+                    peer["id"],
+                )
+                identities_to_upgrade = [
+                    f"caller_{session_id}",
+                    f"caller_{peer['id']}",
+                ]
+
+        for ident in identities_to_upgrade:
+            await request.app.state.livekit.update_participant_permissions(
+                room_name=room_name,
+                identity=ident,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+                can_publish_sources=["microphone", "camera", "screen_share"],
+            )
+
+        return {
+            "video_escalated": True,
+            "waiting_for_peer": False,
+            "upgraded_identities": identities_to_upgrade,
+        }
+
+    # ---------- 8. Supervisor Barge-In ----------
+
+    @app.post("/v1/sessions/{session_id}/supervisor/barge")
+    async def supervisor_barge(
+        session_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role != "supervisor" or not actor.supervisor_id:
+            raise HTTPException(403, "Requires supervisor token")
+
+        async with request.app.state.pool.acquire() as conn:
+            sup = await conn.fetchrow(
+                "SELECT can_barge FROM supervisors WHERE tenant_id = $1 AND id = $2 AND active = TRUE",
+                actor.tenant_id,
+                actor.supervisor_id,
+            )
+            if not sup or not sup["can_barge"]:
+                raise HTTPException(403, "Supervisor does not have barge permission")
+
+            s = await conn.fetchrow(
+                "SELECT room_name, state FROM sessions WHERE tenant_id = $1 AND id = $2",
+                actor.tenant_id,
+                session_id,
+            )
+            if not s or s["state"] not in ("connecting", "active") or not s["room_name"]:
+                raise HTTPException(409, "Session not active")
+
+        await request.app.state.livekit.update_participant_permissions(
+            room_name=s["room_name"],
+            identity=actor.identity,
+            can_publish=True,
+            can_subscribe=True,
+            can_publish_data=True,
+            can_publish_sources=["microphone"],
+            hidden=False,
+        )
+        return {"barged_in": True, "room_name": s["room_name"]}
+
+    # ---------- 9. Symmetric "Next" Skip & User Blocking ----------
+
+    @app.post("/v1/sessions/{session_id}/next")
+    async def symmetric_next(
+        session_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Ends current symmetric match and immediately re-queues the caller."""
+        if actor.role != "caller" or actor.session_id != session_id:
+            raise HTTPException(403, "Wrong session")
+
+        room_to_close: str | None = None
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            s = await conn.fetchrow(
+                """
+                SELECT s.id, s.tenant_id, s.queue_id, s.requester_id, s.peer_session_id,
+                       s.room_name, s.topics, s.context, q.matching_mode, q.join_gate_mode
+                FROM sessions s
+                JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                WHERE s.tenant_id = $1 AND s.id = $2
+                FOR UPDATE OF s
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+            if not s or s["matching_mode"] != "symmetric_random":
+                raise HTTPException(400, "'Next' is only available for symmetric random queues")
+
+            # Sliding-window skip-spam gate (blueprint §2): cap re-queue churn
+            if not await check_roulette_rate(
+                conn,
+                tenant_id=actor.tenant_id,
+                requester_id=s["requester_id"],
+                max_sessions=request.app.state.settings.roulette_rate_max_sessions,
+                window_seconds=request.app.state.settings.roulette_rate_window_seconds,
+            ):
+                raise HTTPException(
+                    429,
+                    "Skip rate limit exceeded; try again shortly",
+                )
+
+            room_to_close = s["room_name"]
+            await conn.execute(
+                """
+                UPDATE sessions
+                SET state = 'ended', ended_at = NOW(), reserved_until = NULL
+                WHERE tenant_id = $1 AND id = $2
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+            if s["peer_session_id"]:
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = 'ended', ended_at = NOW(), reserved_until = NULL
+                    WHERE tenant_id = $1 AND id = $2 AND state NOT IN ('ended', 'abandoned')
+                    """,
+                    actor.tenant_id,
+                    s["peer_session_id"],
+                )
+
+            join_gate_status, peer_blurred = _initial_join_gate(s["join_gate_mode"])
+            new_s = await conn.fetchrow(
+                """
+                INSERT INTO sessions (
+                    tenant_id, queue_id, requester_id, topics, context,
+                    caller_consent_status, agent_consent_status, consent_status,
+                    join_gate_status, peer_blurred
+                )
+                VALUES ($1, $2, $3, $4, $5, 'not_required', 'not_required', 'not_required', $6, $7)
+                RETURNING id, state, join_gate_status, peer_blurred
+                """,
+                s["tenant_id"],
+                s["queue_id"],
+                s["requester_id"],
+                s["topics"],
+                s["context"],
+                join_gate_status,
+                peer_blurred,
+            )
+
+        if room_to_close:
+            try:
+                await request.app.state.livekit.delete_room(room_name=room_to_close)
+            except Exception:
+                pass
+
+        new_jwt = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=actor.tenant_id,
+                session_id=new_s["id"],
+                user_id=actor.user_id,
+                identity=f"caller_{new_s['id']}",
+                role="caller",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "new_session_id": str(new_s["id"]),
+            "session_token": new_jwt,
+            "state": new_s["state"],
+            "join_gate_mode": s["join_gate_mode"],
+            "join_gate_status": new_s["join_gate_status"],
+            "peer_blurred": new_s["peer_blurred"],
+        }
+
+    class BlockUserRequest(BaseModel):
+        blocked_user_id: UUID
+        scope: Literal["global", "tenant"] = "tenant"
+        reason: str | None = None
+        report_abuse: bool = False
+
+    @app.post("/v1/users/block")
+    async def block_user(
+        body: BlockUserRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if not actor.user_id:
+            raise HTTPException(403, "User identity required to create a block")
+
+        block_tenant = None if body.scope == "global" else actor.tenant_id
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            if body.scope == "global":
+                await conn.execute(
+                    """
+                    INSERT INTO user_blocks (blocker_id, blocked_id, scope, tenant_id, reason)
+                    VALUES ($1, $2, 'global', NULL, $3)
+                    ON CONFLICT (blocker_id, blocked_id) WHERE scope = 'global' DO NOTHING
+                    """,
+                    actor.user_id,
+                    body.blocked_user_id,
+                    body.reason,
+                )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO user_blocks (blocker_id, blocked_id, scope, tenant_id, reason)
+                    VALUES ($1, $2, 'tenant', $3, $4)
+                    ON CONFLICT (tenant_id, blocker_id, blocked_id) WHERE scope = 'tenant' DO NOTHING
+                    """,
+                    actor.user_id,
+                    body.blocked_user_id,
+                    block_tenant,
+                    body.reason,
+                )
+
+            if body.report_abuse:
+                await conn.execute(
+                    """
+                    UPDATE public_users
+                    SET strike_count = strike_count + 1,
+                        reputation_score = GREATEST(reputation_score - 25, 0),
+                        cooldown_until = NOW() + INTERVAL '15 minutes',
+                        banned_at = CASE WHEN strike_count + 1 >= 3 THEN NOW() ELSE banned_at END
+                    WHERE id = $1
+                    """,
+                    body.blocked_user_id,
+                )
+
+        return {"blocked": True, "scope": body.scope}
+
+    # ---------- 10. Authoritative LiveKit Webhooks (Row-First Egress, Teardown & Metering) ----------
+
+    @app.post("/v1/webhooks/livekit")
+    async def livekit_webhook(request: Request, authorization: str = Header(...)):
+        body = (await request.body()).decode("utf-8")
+        try:
+            event = request.app.state.livekit.verify_webhook(body, authorization)
+        except Exception as exc:
+            raise HTTPException(401, "Invalid LiveKit webhook signature") from exc
+
+        event_type = event.event
+        room_name = event.room.name if event.room else None
+        participant = event.participant if hasattr(event, "participant") else None
+        participant_identity = participant.identity if participant else None
+
+        async with request.app.state.pool.acquire() as conn:
+            if (
+                event_type == "participant_joined"
+                and room_name
+                and participant_identity
+                and not participant_identity.startswith("sup_")
+            ):
+                # Append non-hidden participant; only activate room once >= 2 participants joined.
+                activated_rows = []
+                async with conn.transaction():
+                    rows = await conn.fetch(
+                        """
+                        SELECT id, tenant_id, queue_id, state, joined_participants,
+                               recording_enabled, consent_status
+                        FROM sessions
+                        WHERE room_name = $1
+                          AND state IN ('matched', 'connecting', 'active')
+                        ORDER BY id
+                        FOR UPDATE
+                        """,
+                        room_name,
+                    )
+                    for r in rows:
+                        joined = list(r["joined_participants"] or [])
+                        if participant_identity not in joined:
+                            joined.append(participant_identity)
+                        if r["state"] in ("matched", "connecting") and len(joined) >= 2:
+                            await conn.execute(
+                                """
+                                UPDATE sessions
+                                SET joined_participants = $1,
+                                    state = 'active',
+                                    started_at = COALESCE(started_at, NOW()),
+                                    reserved_until = NULL
+                                WHERE tenant_id = $2 AND id = $3
+                                """,
+                                joined,
+                                r["tenant_id"],
+                                r["id"],
+                            )
+                            activated_rows.append(r)
+                        else:
+                            await conn.execute(
+                                """
+                                UPDATE sessions
+                                SET joined_participants = $1
+                                WHERE tenant_id = $2 AND id = $3
+                                """,
+                                joined,
+                                r["tenant_id"],
+                                r["id"],
+                            )
+
+                # Trigger egress once for the room if consented & enabled (row-first)
+                for row in activated_rows:
+                    if row["recording_enabled"] and row["consent_status"] == "granted":
+                        await _start_room_egress_row_first(
+                            conn=conn,
+                            lk_gateway=request.app.state.livekit,
+                            bucket=request.app.state.settings.s3_recording_bucket,
+                            session_row=row,
+                            room_name=room_name,
+                        )
+                        break
+
+            elif (
+                event_type == "participant_left"
+                and room_name
+                and participant
+                and not participant.identity.startswith("sup_")
+            ):
+                s = await conn.fetchrow(
+                    "SELECT id, tenant_id, started_at FROM sessions WHERE room_name = $1 LIMIT 1",
+                    room_name,
+                )
+                if s and s["started_at"] is not None:
+                    joined_at = participant.joined_at or 0
+                    active_start = int(s["started_at"].timestamp())
+                    effective_start = max(joined_at, active_start)
+                    now_s = int(datetime.now(timezone.utc).timestamp())
+                    duration_s = max(0, now_s - effective_start)
+                    if duration_s > 0:
+                        await conn.execute(
+                            """
+                            INSERT INTO usage_events
+                              (tenant_id, session_id, idempotency_key, metric, quantity)
+                            VALUES ($1, $2, $3, 'participant_seconds', $4)
+                            ON CONFLICT (idempotency_key) DO NOTHING
+                            """,
+                            s["tenant_id"],
+                            s["id"],
+                            f"lk:{event.id}",
+                            duration_s,
+                        )
+
+            elif event_type == "room_finished" and room_name:
+                async with conn.transaction():
+                    ended_rows = await conn.fetch(
+                        """
+                        UPDATE sessions
+                        SET state = 'ended',
+                            reserved_until = NULL,
+                            ended_at = COALESCE(ended_at, NOW())
+                        WHERE room_name = $1
+                          AND state NOT IN ('ended', 'abandoned')
+                        RETURNING tenant_id, agent_id
+                        """,
+                        room_name,
+                    )
+                    for row in ended_rows:
+                        if row["agent_id"]:
+                            await conn.execute(
+                                """
+                                UPDATE agents
+                                SET active_sessions = GREATEST(active_sessions - 1, 0),
+                                    status = CASE
+                                        WHEN GREATEST(active_sessions - 1, 0) = 0 AND status != 'offline'
+                                            THEN 'idle'
+                                        ELSE status
+                                    END,
+                                    last_completed_at = NOW()
+                                WHERE tenant_id = $1 AND id = $2
+                                """,
+                                row["tenant_id"],
+                                row["agent_id"],
+                            )
+
+            elif event_type == "egress_ended" and getattr(event, "egress_info", None):
+                info = event.egress_info
+                dur_s = (
+                    max(0, int((info.ended_at - info.started_at) / 1_000_000_000))
+                    if getattr(info, "ended_at", 0) and getattr(info, "started_at", 0)
+                    else 0
+                )
+                new_status = "ready" if not (info.error or "") else "failed"
+
+                # Match by egress_id first; fall back to storage_uri for crash-window reconciliation
+                rec = await conn.fetchrow(
+                    """
+                    UPDATE recordings
+                    SET status = $2,
+                        duration_seconds = $3
+                    WHERE egress_id = $1
+                    RETURNING tenant_id, session_id
+                    """,
+                    info.egress_id,
+                    new_status,
+                    dur_s,
+                )
+                if not rec and getattr(info, "file_results", None):
+                    filepath = info.file_results[0].filename
+                    storage_uri = f"s3://{request.app.state.settings.s3_recording_bucket}/{filepath}"
+                    rec = await conn.fetchrow(
+                        """
+                        UPDATE recordings
+                        SET egress_id = $1,
+                            status = $2,
+                            duration_seconds = $3
+                        WHERE storage_uri = $4 AND status = 'starting'
+                        RETURNING tenant_id, session_id
+                        """,
+                        info.egress_id,
+                        new_status,
+                        dur_s,
+                        storage_uri,
+                    )
+
+                if rec and dur_s > 0 and new_status == "ready":
+                    await conn.execute(
+                        """
+                        INSERT INTO usage_events
+                          (tenant_id, session_id, idempotency_key, metric, quantity)
+                        VALUES ($1, $2, $3, 'recording_seconds', $4)
+                        ON CONFLICT (idempotency_key) DO NOTHING
+                        """,
+                        rec["tenant_id"],
+                        rec["session_id"],
+                        f"lk:egress:{info.egress_id}",
+                        dur_s,
+                    )
+
+        return {"ok": True}
+
+    # ---------- 11. Session Inspection & Admin Routing Tick ----------
+
+    @app.get("/v1/sessions/{session_id}")
+    async def get_session(
+        session_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        async with request.app.state.pool.acquire() as conn:
+            s = await conn.fetchrow(
+                """
+                SELECT s.id, s.tenant_id, s.queue_id, s.agent_id, s.peer_session_id,
+                       s.state, s.room_name, s.caller_consent_status,
+                       s.agent_consent_status, s.consent_status,
+                       s.recording_enabled, s.video_opt_in, s.video_escalated,
+                       s.join_gate_status, s.join_gate_checked_at, s.peer_blurred,
+                       s.joined_participants, s.context, s.topics,
+                       q.matching_mode, q.initial_mode, q.join_gate_mode
+                FROM sessions s
+                JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                WHERE s.tenant_id = $1 AND s.id = $2
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+        if not s:
+            raise HTTPException(404, "Session not found")
+        if actor.role == "caller" and actor.session_id != session_id:
+            raise HTTPException(403, "Forbidden")
+        if actor.role == "agent" and s["agent_id"] != actor.agent_id:
+            raise HTTPException(403, "Forbidden")
+        return {
+            "id": str(s["id"]),
+            "state": s["state"],
+            "room_name": s["room_name"],
+            "matching_mode": s["matching_mode"],
+            "initial_mode": s["initial_mode"],
+            "join_gate_mode": s["join_gate_mode"],
+            "join_gate_status": s["join_gate_status"],
+            "join_gate_checked_at": (
+                s["join_gate_checked_at"].isoformat() if s["join_gate_checked_at"] else None
+            ),
+            "peer_blurred": s["peer_blurred"],
+            "caller_consent_status": s["caller_consent_status"],
+            "agent_consent_status": s["agent_consent_status"],
+            "consent_status": s["consent_status"],
+            "recording_enabled": s["recording_enabled"],
+            "video_opt_in": s["video_opt_in"],
+            "video_escalated": s["video_escalated"],
+            "joined_participants": list(s["joined_participants"]),
+            "context": json.loads(s["context"]) if isinstance(s["context"], str) else s["context"],
+            "topics": list(s["topics"]),
+        }
+
+    @app.post("/v1/admin/tick", dependencies=[Depends(require_admin)])
+    async def admin_tick(request: Request):
+        """Runs one asymmetric tick, one symmetric tick, and one reaper pass."""
+        ttl = request.app.state.settings.reservation_ttl_seconds
+        async with request.app.state.pool.acquire() as conn:
+            asym = await run_asymmetric_match_tick(conn, reservation_ttl_seconds=ttl)
+            sym = await run_symmetric_match_tick(conn, reservation_ttl_seconds=ttl)
+            reaped = await reap_expired_reservations(conn)
+        return {"asymmetric": asym, "symmetric": sym, "reaped": reaped}
+
+    return app
+
+
+async def _start_room_egress_row_first(
+    *,
+    conn: asyncpg.Connection,
+    lk_gateway: LiveKitGateway,
+    bucket: str,
+    session_row: Any,
+    room_name: str,
+) -> UUID | None:
+    """REAL FIX #3: Commits recordings row with status='starting' & expires_at BEFORE calling LiveKit."""
+    key = f"tenants/{session_row['tenant_id']}/sessions/{session_row['id']}/{secrets.token_hex(4)}.mp4"
+    storage_uri = f"s3://{bucket}/{key}"
+
+    async with conn.transaction():
+        retention_days = await conn.fetchval(
+            """
+            SELECT rp.retention_days
+            FROM queues q
+            JOIN retention_policies rp
+              ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+            WHERE q.tenant_id = $1 AND q.id = $2
+            """,
+            session_row["tenant_id"],
+            session_row["queue_id"],
+        )
+        rec_id = await conn.fetchval(
+            """
+            INSERT INTO recordings (tenant_id, session_id, storage_uri, status, expires_at)
+            VALUES ($1, $2, $3, 'starting', NOW() + make_interval(days => $4))
+            ON CONFLICT (tenant_id, session_id)
+                WHERE status IN ('starting', 'recording')
+                DO NOTHING
+            RETURNING id
+            """,
+            session_row["tenant_id"],
+            session_row["id"],
+            storage_uri,
+            retention_days,
+        )
+
+    if not rec_id:
+        return None  # Egress already starting/running for this session
+
+    try:
+        egress_id = await lk_gateway.start_room_composite_egress(
+            room_name=room_name,
+            filepath=key,
+            bucket=bucket,
+        )
+    except Exception:
+        await conn.execute(
+            "UPDATE recordings SET status = 'failed' WHERE id = $1",
+            rec_id,
+        )
+        raise
+
+    await conn.execute(
+        """
+        UPDATE recordings
+        SET status = 'recording', egress_id = $1
+        WHERE id = $2
+        """,
+        egress_id,
+        rec_id,
+    )
+    return rec_id
+
+
+app = create_app()

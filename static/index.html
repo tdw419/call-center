@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dual-Mode Roulette &amp; Managed Call Center Console</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131924;
+      --border: #243044;
+      --text: #e6edf7;
+      --muted: #8fa3bf;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 16px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .mode-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      background: #1d2738;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0ea5e9; color: #04131c; border-color: #0ea5e9; }
+    button.green { background: #10b981; color: #031a12; border-color: #10b981; }
+    button.danger { background: #ef4444; color: #fff; border-color: #ef4444; }
+    button.active-tab { outline: 2px solid var(--accent); }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .pane {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input {
+      background: #0d121b;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      flex: 1;
+      min-width: 140px;
+    }
+    pre {
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin: 0;
+      font-size: 12px;
+      overflow: auto;
+      max-height: 260px;
+      color: #a7f3d0;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .preview-wrap {
+      position: relative;
+      height: 84px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: linear-gradient(135deg, #0f172a, #1e293b);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .preview-feed {
+      font-size: 12px;
+      color: var(--accent);
+      transition: filter 0.25s ease;
+    }
+    .preview-wrap.blurred .preview-feed {
+      filter: blur(12px);
+    }
+    .blur-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--amber);
+      background: rgba(7, 10, 15, 0.55);
+      backdrop-filter: blur(8px);
+      transition: opacity 0.25s ease;
+    }
+    .preview-wrap:not(.blurred) .blur-overlay {
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>Dual-Mode Routing Console</strong>
+      <span class="badge" id="modeBadge">Mode: Public Random</span>
+    </div>
+    <div class="mode-bar">
+      <button id="tabPublic" class="active-tab" onclick="setMode('public')">Public Random</button>
+      <button id="tabCompany" onclick="setMode('company')">Company Random (Acme)</button>
+      <button id="tabSupport" onclick="setMode('support')">Tech Support (2-Party Consent)</button>
+      <button class="green" onclick="runTick()">Run Routing Tick</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Pane A: Caller / Peer A -->
+    <section class="pane">
+      <div class="row">
+        <strong id="paneATitle">Peer A (Public User)</strong>
+        <span class="badge" id="paneAState">idle</span>
+        <span class="badge" id="paneAGate">gate: idle</span>
+      </div>
+      <div class="preview-wrap blurred" id="previewA">
+        <div class="preview-feed">Peer A Video Stream (LiveKit SFU)</div>
+        <div class="blur-overlay" id="blurLabelA">Peer Blurred — Join Gate Pending</div>
+      </div>
+      <div class="row">
+        <input id="paneAInput" placeholder="Topics (e.g. rust,linux) or Dept (engineering)" value="rust,linux" />
+        <button class="primary" onclick="startPaneA()">1. Enqueue</button>
+      </div>
+      <div class="row">
+        <button onclick="runJoinGate('A')">1b. Join Gate Snapshot</button>
+        <button onclick="consentPane('A', true)">Consent: Grant</button>
+        <button class="danger" onclick="consentPane('A', false)">Consent: Decline</button>
+        <button onclick="mintToken('A')">2. Mint LiveKit Token</button>
+        <button class="green" onclick="escalateVideo('A')">3. Opt-In / Approve Video</button>
+        <button class="primary" onclick="startRoulette('A')">Spin (Chat Roulette)</button>
+        <button onclick="nextMatch('A')">Next</button>
+        <button onclick="skipAndSpin('A')">Next + Spin</button>
+      </div>
+      <pre id="logA">Ready.</pre>
+    </section>
+
+    <!-- Pane B: Peer B / Agent -->
+    <section class="pane">
+      <div class="row">
+        <strong id="paneBTitle">Peer B (Public User)</strong>
+        <span class="badge" id="paneBState">idle</span>
+        <span class="badge" id="paneBGate">gate: idle</span>
+      </div>
+      <div class="preview-wrap blurred" id="previewB">
+        <div class="preview-feed">Peer B Video Stream (LiveKit SFU)</div>
+        <div class="blur-overlay" id="blurLabelB">Peer Blurred — Join Gate Pending</div>
+      </div>
+      <div class="row">
+        <input id="paneBInput" placeholder="Topics (e.g. linux,music) or Dept (design)" value="linux,music" />
+        <button class="primary" onclick="startPaneB()">1. Enqueue / Ready Agent</button>
+      </div>
+      <div class="row">
+        <button onclick="runJoinGate('B')">1b. Join Gate Snapshot</button>
+        <button onclick="consentPane('B', true)">Agent Consent: Grant</button>
+        <button onclick="mintToken('B')">2. Mint LiveKit Token</button>
+        <button class="green" onclick="escalateVideo('B')">3. Opt-In Video (Peer B)</button>
+        <button class="primary" onclick="startRoulette('B')">Spin (Chat Roulette)</button>
+        <button onclick="refreshBoth()">Refresh Status</button>
+        <button onclick="skipAndSpin('B')">Next + Spin</button>
+      </div>
+      <pre id="logB">Ready.</pre>
+    </section>
+  </div>
+
+  <script>
+    const ADMIN_KEY = "dev-admin-api-key";
+    const ACME_TENANT = "11111111-1111-1111-1111-111111111111";
+    const ACME_AGENT = "22222222-2222-2222-2222-222222222222";
+
+    let mode = "public";
+    const state = {
+      A: { token: null, sessionId: null, disclosureVersion: null },
+      B: { token: null, sessionId: null, disclosureVersion: null },
+    };
+
+    function log(pane, obj) {
+      document.getElementById("log" + pane).textContent =
+        typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+    }
+
+    function setMode(m) {
+      mode = m;
+      document.querySelectorAll(".mode-bar button").forEach(b => b.classList.remove("active-tab"));
+      document.getElementById("tab" + m[0].toUpperCase() + m.slice(1)).classList.add("active-tab");
+      document.getElementById("modeBadge").textContent = "Mode: " + m;
+      if (m === "public") {
+        document.getElementById("paneATitle").textContent = "Peer A (Public User)";
+        document.getElementById("paneBTitle").textContent = "Peer B (Public User)";
+        document.getElementById("paneAInput").value = "rust,linux";
+        document.getElementById("paneBInput").value = "linux,music";
+      } else if (m === "company") {
+        document.getElementById("paneATitle").textContent = "Employee A (Acme Watercooler)";
+        document.getElementById("paneBTitle").textContent = "Employee B (Acme Watercooler)";
+        document.getElementById("paneAInput").value = "engineering";
+        document.getElementById("paneBInput").value = "design";
+      } else {
+        document.getElementById("paneATitle").textContent = "Support Caller (Signed Link)";
+        document.getElementById("paneBTitle").textContent = "Acme Support Agent (Alex)";
+        document.getElementById("paneAInput").value = "SUP-4821";
+        document.getElementById("paneBInput").value = "idle";
+      }
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw { status: res.status, data };
+      return data;
+    }
+
+    async function startPaneA() {
+      try {
+        if (mode === "public") {
+          const reg = await api("/v1/public/register", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              device_token: "dev-device-a-" + Math.random().toString(36).slice(2),
+              display_name: "Peer A",
+              age_verified_18: true,
+            }),
+          });
+          const topics = document.getElementById("paneAInput").value.split(",").map(s => s.trim()).filter(Boolean);
+          const enq = await api("/v1/public/enqueue", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer " + reg.access_token },
+            body: JSON.stringify({ queue_name: "public-random", topics }),
+          });
+          state.A = { token: enq.session_token, sessionId: enq.session_id, disclosureVersion: null };
+          log("A", enq);
+        } else if (mode === "company") {
+          const emp = await api(`/v1/tenants/${ACME_TENANT}/employees/token`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Admin-API-Key": ADMIN_KEY },
+            body: JSON.stringify({ user_id: crypto.randomUUID(), display_name: "Alice", department: document.getElementById("paneAInput").value }),
+          });
+          const enq = await api("/v1/company/enqueue", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer " + emp.employee_token },
+            body: JSON.stringify({ queue_name: "company-random", department: document.getElementById("paneAInput").value }),
+          });
+          state.A = { token: enq.session_token, sessionId: enq.session_id, disclosureVersion: enq.disclosure?.version || null };
+          log("A", enq);
+        } else {
+          const inv = await api("/v1/invites", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Admin-API-Key": ADMIN_KEY },
+            body: JSON.stringify({
+              tenant_id: ACME_TENANT,
+              queue_name: "tech-support",
+              context: { ticket_id: document.getElementById("paneAInput").value },
+            }),
+          });
+          const red = await api("/v1/invites/redeem", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: inv.invite_token }),
+          });
+          state.A = { token: red.session_token, sessionId: red.session_id, disclosureVersion: red.disclosure?.version || null };
+          log("A", red);
+        }
+      } catch (e) { log("A", e); }
+    }
+
+    async function startPaneB() {
+      try {
+        if (mode === "public") {
+          const reg = await api("/v1/public/register", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              device_token: "dev-device-b-" + Math.random().toString(36).slice(2),
+              display_name: "Peer B",
+              age_verified_18: true,
+            }),
+          });
+          const topics = document.getElementById("paneBInput").value.split(",").map(s => s.trim()).filter(Boolean);
+          const enq = await api("/v1/public/enqueue", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer " + reg.access_token },
+            body: JSON.stringify({ queue_name: "public-random", topics }),
+          });
+          state.B = { token: enq.session_token, sessionId: enq.session_id, disclosureVersion: null };
+          log("B", enq);
+        } else if (mode === "company") {
+          const emp = await api(`/v1/tenants/${ACME_TENANT}/employees/token`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Admin-API-Key": ADMIN_KEY },
+            body: JSON.stringify({ user_id: crypto.randomUUID(), display_name: "Bob", department: document.getElementById("paneBInput").value }),
+          });
+          const enq = await api("/v1/company/enqueue", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer " + emp.employee_token },
+            body: JSON.stringify({ queue_name: "company-random", department: document.getElementById("paneBInput").value }),
+          });
+          state.B = { token: enq.session_token, sessionId: enq.session_id, disclosureVersion: enq.disclosure?.version || null };
+          log("B", enq);
+        } else {
+          const ag = await api(`/v1/tenants/${ACME_TENANT}/agents/${ACME_AGENT}/token`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Admin-API-Key": ADMIN_KEY },
+            body: JSON.stringify({ set_status: "idle" }),
+          });
+          state.B = { token: ag.agent_token, sessionId: state.A.sessionId, disclosureVersion: "v2026-01-two-party" };
+          log("B", ag);
+        }
+      } catch (e) { log("B", e); }
+    }
+
+    async function runTick() {
+      try {
+        const res = await api("/v1/admin/tick", {
+          method: "POST",
+          headers: { "X-Admin-API-Key": ADMIN_KEY },
+        });
+        if (mode === "support" && res.asymmetric?.session_id) {
+          state.B.sessionId = res.asymmetric.session_id;
+        }
+        log("A", { tick: res });
+        await refreshBoth();
+      } catch (e) { log("A", e); }
+    }
+
+    async function consentPane(pane, granted) {
+      try {
+        const s = state[pane];
+        const sid = s.sessionId || state.A.sessionId;
+        const res = await api(`/v1/sessions/${sid}/consent`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + s.token },
+          body: JSON.stringify({ disclosure_version: s.disclosureVersion || "v2026-01-two-party", granted }),
+        });
+        log(pane, res);
+      } catch (e) { log(pane, e); }
+    }
+
+    async function mintToken(pane) {
+      try {
+        const s = state[pane];
+        const sid = s.sessionId || state.A.sessionId;
+        const res = await api(`/v1/sessions/${sid}/token`, {
+          method: "POST",
+          headers: { Authorization: "Bearer " + s.token },
+        });
+        log(pane, res);
+      } catch (e) { log(pane, e); }
+    }
+
+    async function escalateVideo(pane) {
+      try {
+        const s = state[pane];
+        const res = await api(`/v1/sessions/${s.sessionId}/escalate-video`, {
+          method: "POST",
+          headers: { Authorization: "Bearer " + s.token },
+        });
+        log(pane, res);
+      } catch (e) { log(pane, e); }
+    }
+
+    async function nextMatch(pane) {
+      try {
+        const s = state[pane];
+        const res = await api(`/v1/sessions/${s.sessionId}/next`, {
+          method: "POST",
+          headers: { Authorization: "Bearer " + s.token },
+        });
+        state[pane].sessionId = res.new_session_id;
+        state[pane].token = res.session_token;
+        log(pane, res);
+      } catch (e) { log(pane, e); }
+    }
+
+    // Capture a T=0s snapshot for the pre-match / blur-overlay join gate.
+    // Uses canvas fallback when no physical camera is attached in dev/headless browsers.
+    function captureJoinGateFrameB64(pane) {
+      const canvas = document.createElement("canvas");
+      canvas.width = 64;
+      canvas.height = 48;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = pane === "A" ? "#102a43" : "#1f2937";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#38bdf8";
+      ctx.fillRect(8, 8, 48, 32);
+      const dataUrl = canvas.toDataURL("image/png");
+      return dataUrl.split(",")[1];
+    }
+
+    function updateBlurUI(pane, gateStatus, peerBlurred) {
+      const wrap = document.getElementById("preview" + pane);
+      const badge = document.getElementById("pane" + pane + "Gate");
+      const label = document.getElementById("blurLabel" + pane);
+      if (badge && gateStatus) badge.textContent = "gate: " + gateStatus;
+      if (!wrap) return;
+      if (peerBlurred === false) {
+        wrap.classList.remove("blurred");
+      } else {
+        wrap.classList.add("blurred");
+        if (label) {
+          label.textContent =
+            gateStatus === "passed"
+              ? "Peer Blurred — Waiting for Match / Peer Check"
+              : "Peer Blurred — Join Gate (" + (gateStatus || "pending") + ")";
+        }
+      }
+    }
+
+    async function runJoinGate(pane) {
+      try {
+        const s = state[pane];
+        if (!s.sessionId || !s.token) throw new Error("Enqueue first before join gate");
+        const frame_b64 = captureJoinGateFrameB64(pane);
+        const res = await api(`/v1/sessions/${s.sessionId}/join-gate`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + s.token,
+          },
+          body: JSON.stringify({ frame_b64, content_type: "image/png" }),
+        });
+        updateBlurUI(pane, res.join_gate_status, res.peer_blurred);
+        log(pane, res);
+        return res;
+      } catch (e) {
+        updateBlurUI(pane, "rejected", true);
+        log(pane, e);
+        throw e;
+      }
+    }
+
+    // One-button chat roulette: register -> enqueue -> join gate -> spin (tick + poll) -> connect.
+    // Keep spinning until the matcher pairs us (or timeout); then mint the room token.
+    const ROULETTE_TIMEOUT_MS = 30000;
+    const JOINABLE_STATES = new Set(["matched", "connecting", "active"]);
+
+    async function pollSession(pane) {
+      const s = state[pane];
+      return api(`/v1/sessions/${s.sessionId}`, {
+        headers: { Authorization: "Bearer " + s.token },
+      });
+    }
+
+    async function spinExistingSession(pane) {
+      const deadline = Date.now() + ROULETTE_TIMEOUT_MS;
+      let info = null;
+      while (Date.now() < deadline) {
+        // Dev console has no background worker, so drive the matcher ourselves.
+        await runTick();
+        info = await pollSession(pane);
+        updateBlurUI(pane, info.join_gate_status, info.peer_blurred);
+        if (JOINABLE_STATES.has(info.state)) break;
+        log(pane, "Roulette: waiting for a partner...");
+        await new Promise(r => setTimeout(r, 500));
+      }
+
+      if (!info || !JOINABLE_STATES.has(info.state)) {
+        log(pane, { roulette: "no_partner_found", waited_ms: ROULETTE_TIMEOUT_MS });
+        return;
+      }
+      await mintToken(pane);
+      updateBlurUI(pane, info.join_gate_status, info.peer_blurred);
+      log(pane, {
+        roulette: "connected",
+        state: info.state,
+        room_name: info.room_name,
+        join_gate_status: info.join_gate_status,
+        peer_blurred: info.peer_blurred,
+        topics: info.topics,
+      });
+    }
+
+    async function startRoulette(pane) {
+      try {
+        log(pane, "Roulette: finding a stranger...");
+        await (pane === "A" ? startPaneA() : startPaneB());
+        if (!state[pane].sessionId) throw new Error("Enqueue failed; cannot spin");
+
+        if (mode === "public") {
+          log(pane, "Roulette: running pre-match join gate...");
+          await runJoinGate(pane);
+        }
+
+        await spinExistingSession(pane);
+      } catch (e) { log(pane, e); }
+    }
+
+    // Chat-roulette "Next": end the current match, re-queue, clear fresh join gate, and spin again.
+    async function skipAndSpin(pane) {
+      try {
+        await nextMatch(pane);
+        if (mode === "public") {
+          await runJoinGate(pane);
+        }
+        await spinExistingSession(pane);
+      } catch (e) { log(pane, e); }
+    }
+
+    async function refreshBoth() {
+      for (const p of ["A", "B"]) {
+        if (!state[p].token || !state[p].sessionId) continue;
+        try {
+          const info = await api(`/v1/sessions/${state[p].sessionId}`, {
+            headers: { Authorization: "Bearer " + state[p].token },
+          });
+          document.getElementById("pane" + p + "State").textContent = info.state;
+          updateBlurUI(p, info.join_gate_status, info.peer_blurred);
+          log(p, info);
+        } catch (e) { log(p, e); }
+      }
+    }
+  </script>
+</body>
+</html>
