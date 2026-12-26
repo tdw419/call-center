@@ -81,15 +81,15 @@
       "difficulty": "medium"
     },
     "r5": {
-      "status": "IN_PROGRESS",
+      "status": "LANDED",
       "title": "WebRTC and matchmaking SLO observability",
       "ticket": ".factory/tickets/r5_webrtc_observability.md",
       "receipt": ".factory/receipts/r5_webrtc_observability.md",
       "claimed_by": "builder-phase2-tick-r5",
       "opened": "2026-12-26T20:34:38.325452+00:00",
       "claimed_at": "2026-12-26T23:28:10.048715+00:00",
-      "landed_at": null,
-      "commit": null,
+      "landed_at": "2026-12-26T23:38:19.040027+00:00",
+      "commit": "592bfb404fcabcf22b8795d3b5d8169e5c6ece59",
       "files": [
         "migrations/007_webrtc_observability.sql",
         "src/call_center/app.py",
