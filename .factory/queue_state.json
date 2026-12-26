@@ -45,15 +45,15 @@
       "difficulty": "medium"
     },
     "r3": {
-      "status": "IN_PROGRESS",
+      "status": "LANDED",
       "title": "Multi-signal virtual camera and video-injection defenses",
       "ticket": ".factory/tickets/r3_virtual_cam_defenses.md",
       "receipt": ".factory/receipts/r3_virtual_cam_defenses.md",
       "claimed_by": "builder-phase2-tick-r3",
       "opened": "2026-12-26T20:34:38.238936+00:00",
       "claimed_at": "2026-12-26T22:10:30+00:00",
-      "landed_at": null,
-      "commit": null,
+      "landed_at": "2026-12-26T22:31:00+00:00",
+      "commit": "ced0efecad5ca98faf814a0af27e381dcecb0db7",
       "files": [
         "migrations/005_virtual_cam_signals.sql",
         "src/call_center/moderation.py",
