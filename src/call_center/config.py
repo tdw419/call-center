@@ -25,6 +25,12 @@ class Settings:
     moderation_review_threshold: float = 0.45
     moderation_phash_hamming_threshold: int = 6
     moderation_fail_closed: bool = True
+    moderation_trusted_reputation_threshold: int = 80
+    moderation_trust_account_age_seconds: float = 3600.0
+    moderation_trusted_cadence_seconds: int = 20
+    moderation_lowtrust_cadence_seconds: int = 2
+    moderation_burst_cadence_seconds: int = 1
+    moderation_burst_window_seconds: int = 60
     join_gate_max_frame_bytes: int = 2 * 1024 * 1024
 
     @classmethod
@@ -84,6 +90,24 @@ class Settings:
                 "MODERATION_FAIL_CLOSED", "true"
             ).lower()
             in ("1", "true", "yes"),
+            moderation_trusted_reputation_threshold=int(
+                os.environ.get("MODERATION_TRUSTED_REPUTATION_THRESHOLD", "80")
+            ),
+            moderation_trust_account_age_seconds=float(
+                os.environ.get("MODERATION_TRUST_ACCOUNT_AGE_SECONDS", "3600")
+            ),
+            moderation_trusted_cadence_seconds=int(
+                os.environ.get("MODERATION_TRUSTED_CADENCE_SECONDS", "20")
+            ),
+            moderation_lowtrust_cadence_seconds=int(
+                os.environ.get("MODERATION_LOWTRUST_CADENCE_SECONDS", "2")
+            ),
+            moderation_burst_cadence_seconds=int(
+                os.environ.get("MODERATION_BURST_CADENCE_SECONDS", "1")
+            ),
+            moderation_burst_window_seconds=int(
+                os.environ.get("MODERATION_BURST_WINDOW_SECONDS", "60")
+            ),
             join_gate_max_frame_bytes=int(
                 os.environ.get("JOIN_GATE_MAX_FRAME_BYTES", str(2 * 1024 * 1024))
             ),

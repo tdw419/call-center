@@ -24,6 +24,7 @@ from call_center.moderation import (
     ModerationGateway,
     build_moderation_gateway,
     compute_frame_phash,
+    compute_moderation_cadence_seconds,
 )
 from call_center.routing import (
     check_roulette_rate,
@@ -922,7 +923,54 @@ def create_app(
     class AdminJoinGateRequest(JoinGateRequest):
         stage: Literal["join_gate", "periodic", "burst_escalated", "report_triggered"] = "join_gate"
 
-    async def _execute_join_gate(
+    async def _resolve_periodic_cadence(
+        conn: asyncpg.Connection,
+        *,
+        requester_id: UUID | None,
+        burst_until: datetime | None,
+        client_flag_count: int,
+        settings: Settings,
+    ) -> tuple[int, bool]:
+        """Effective periodic sampling cadence + burst flag for a session row."""
+        now = datetime.now(timezone.utc)
+        burst_active = client_flag_count > 0 or (
+            burst_until is not None and burst_until > now
+        )
+        if burst_active:
+            return settings.moderation_burst_cadence_seconds, True
+
+        reputation_score: int | None = None
+        strike_count = 0
+        banned_at = None
+        account_age_seconds: float | None = None
+        if requester_id:
+            u = await conn.fetchrow(
+                """
+                SELECT reputation_score, strike_count, banned_at, created_at
+                FROM public_users WHERE id = $1
+                """,
+                requester_id,
+            )
+            if u:
+                reputation_score = u["reputation_score"]
+                strike_count = u["strike_count"]
+                banned_at = u["banned_at"]
+                account_age_seconds = (now - u["created_at"]).total_seconds()
+
+        cadence = compute_moderation_cadence_seconds(
+            reputation_score=reputation_score,
+            strike_count=strike_count,
+            banned_at=banned_at,
+            account_age_seconds=account_age_seconds,
+            trusted_reputation_threshold=settings.moderation_trusted_reputation_threshold,
+            trust_account_age_seconds=settings.moderation_trust_account_age_seconds,
+            trusted_cadence_seconds=settings.moderation_trusted_cadence_seconds,
+            lowtrust_cadence_seconds=settings.moderation_lowtrust_cadence_seconds,
+            burst_cadence_seconds=settings.moderation_burst_cadence_seconds,
+        )
+        return cadence, False
+
+    async def _execute_moderation_frame(
         *,
         request: Request,
         session_id: UUID,
@@ -930,6 +978,7 @@ def create_app(
         frame_b64: str,
         content_type: str,
         stage: str = "join_gate",
+        mode: Literal["join_gate", "periodic"] = "join_gate",
     ) -> dict[str, Any] | JSONResponse:
         if content_type not in ALLOWED_FRAME_CONTENT_TYPES:
             raise HTTPException(
@@ -985,6 +1034,8 @@ def create_app(
         incident_id: UUID | None = None
         peer_blurred_out: bool = True
         waiting_for_peer: bool = False
+        cadence_seconds: int | None = None
+        next_sample_at: datetime | None = None
 
         async with request.app.state.pool.acquire() as conn, conn.transaction():
             s = await conn.fetchrow(
@@ -992,6 +1043,8 @@ def create_app(
                 SELECT s.id, s.tenant_id, s.queue_id, s.requester_id, s.peer_session_id,
                        s.state, s.room_name, s.video_opt_in, s.video_escalated,
                        s.join_gate_status, s.peer_blurred,
+                       s.moderation_cadence_seconds, s.moderation_burst_until,
+                       s.client_flag_count,
                        q.matching_mode, q.initial_mode, q.join_gate_mode
                 FROM sessions s
                 JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
@@ -1032,58 +1085,83 @@ def create_app(
             )
 
             if assessment.decision == "pass":
-                await conn.execute(
-                    """
-                    UPDATE sessions
-                    SET join_gate_status = 'passed',
-                        join_gate_checked_at = NOW()
-                    WHERE tenant_id = $1 AND id = $2
-                    """,
-                    s["tenant_id"],
-                    s["id"],
-                )
-                if s["peer_session_id"]:
-                    peer = await conn.fetchrow(
+                if mode == "periodic":
+                    # Mid-call periodic tap: advance the sampling schedule by
+                    # the effective cadence; join-gate / blur state untouched.
+                    cadence_seconds, _burst = await _resolve_periodic_cadence(
+                        conn,
+                        requester_id=s["requester_id"],
+                        burst_until=s["moderation_burst_until"],
+                        client_flag_count=s["client_flag_count"],
+                        settings=request.app.state.settings,
+                    )
+                    row = await conn.fetchrow(
                         """
-                        SELECT id, join_gate_status, video_opt_in, video_escalated
-                        FROM sessions
+                        UPDATE sessions
+                        SET moderation_cadence_seconds = $3,
+                            next_moderation_sample_at = NOW() + ($4 * INTERVAL '1 second')
                         WHERE tenant_id = $1 AND id = $2
-                        FOR UPDATE
+                        RETURNING next_moderation_sample_at
                         """,
                         s["tenant_id"],
-                        s["peer_session_id"],
+                        s["id"],
+                        cadence_seconds,
+                        float(cadence_seconds),
                     )
-                    if peer and peer["join_gate_status"] in ("passed", "not_required"):
-                        peer_blurred_out = False
-                        should_escalate = (
-                            s["initial_mode"] == "video"
-                            or s["video_escalated"]
-                            or (s["video_opt_in"] and peer["video_opt_in"])
-                        )
-                        await conn.execute(
+                    next_sample_at = row["next_moderation_sample_at"]
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE sessions
+                        SET join_gate_status = 'passed',
+                            join_gate_checked_at = NOW()
+                        WHERE tenant_id = $1 AND id = $2
+                        """,
+                        s["tenant_id"],
+                        s["id"],
+                    )
+                    if s["peer_session_id"]:
+                        peer = await conn.fetchrow(
                             """
-                            UPDATE sessions
-                            SET peer_blurred = FALSE,
-                                video_escalated = CASE WHEN $4 THEN TRUE ELSE video_escalated END
-                            WHERE tenant_id = $1 AND id IN ($2, $3)
+                            SELECT id, join_gate_status, video_opt_in, video_escalated
+                            FROM sessions
+                            WHERE tenant_id = $1 AND id = $2
+                            FOR UPDATE
                             """,
                             s["tenant_id"],
-                            s["id"],
-                            peer["id"],
-                            should_escalate,
+                            s["peer_session_id"],
                         )
-                        if should_escalate and s["room_name"]:
-                            upgrade_room_name = s["room_name"]
-                            identities_to_upgrade = [
-                                f"caller_{s['id']}",
-                                f"caller_{peer['id']}",
-                            ]
+                        if peer and peer["join_gate_status"] in ("passed", "not_required"):
+                            peer_blurred_out = False
+                            should_escalate = (
+                                s["initial_mode"] == "video"
+                                or s["video_escalated"]
+                                or (s["video_opt_in"] and peer["video_opt_in"])
+                            )
+                            await conn.execute(
+                                """
+                                UPDATE sessions
+                                SET peer_blurred = FALSE,
+                                    video_escalated = CASE WHEN $4 THEN TRUE ELSE video_escalated END
+                                WHERE tenant_id = $1 AND id IN ($2, $3)
+                                """,
+                                s["tenant_id"],
+                                s["id"],
+                                peer["id"],
+                                should_escalate,
+                            )
+                            if should_escalate and s["room_name"]:
+                                upgrade_room_name = s["room_name"]
+                                identities_to_upgrade = [
+                                    f"caller_{s['id']}",
+                                    f"caller_{peer['id']}",
+                                ]
+                        else:
+                            peer_blurred_out = True
+                            waiting_for_peer = True
                     else:
-                        peer_blurred_out = True
-                        waiting_for_peer = True
-                else:
-                    # Passed while still queued; remains blurred until paired with another passed peer
-                    peer_blurred_out = s["join_gate_mode"] != "disabled"
+                        # Passed while still queued; remains blurred until paired with another passed peer
+                        peer_blurred_out = s["join_gate_mode"] != "disabled"
 
             elif assessment.decision == "review":
                 peer_blurred_out = True
@@ -1131,6 +1209,31 @@ def create_app(
                         }
                     ),
                 )
+
+                if mode == "periodic":
+                    # Borderline mid-call content: fail-closed review incident +
+                    # keep burst-rate sampling until a human resolves it.
+                    cfg = request.app.state.settings
+                    cadence_seconds = cfg.moderation_burst_cadence_seconds
+                    row = await conn.fetchrow(
+                        """
+                        UPDATE sessions
+                        SET moderation_burst_until = GREATEST(
+                                COALESCE(moderation_burst_until, NOW()),
+                                NOW() + ($3 * INTERVAL '1 second')
+                            ),
+                            moderation_cadence_seconds = $4,
+                            next_moderation_sample_at = NOW() + ($5 * INTERVAL '1 second')
+                        WHERE tenant_id = $1 AND id = $2
+                        RETURNING next_moderation_sample_at
+                        """,
+                        s["tenant_id"],
+                        s["id"],
+                        float(cfg.moderation_burst_window_seconds),
+                        cadence_seconds,
+                        float(cfg.moderation_burst_cadence_seconds),
+                    )
+                    next_sample_at = row["next_moderation_sample_at"]
 
             else:
                 # Reject or CSAM hash match: immediately sever, rescue peer, preserve evidence, enforce
@@ -1288,15 +1391,24 @@ def create_app(
         payload = {
             "check_id": str(check_id),
             "decision": assessment.decision,
-            "join_gate_status": "passed" if assessment.decision == "pass" else "review",
-            "peer_blurred": peer_blurred_out,
-            "waiting_for_peer": waiting_for_peer,
             "provider": assessment.provider,
             "nsfw_score": assessment.nsfw_score,
             "violence_score": assessment.violence_score,
             "labels": assessment.labels,
             "upgraded_identities": identities_to_upgrade,
         }
+        if mode == "periodic":
+            payload["stage"] = stage
+            payload["cadence_seconds"] = cadence_seconds
+            payload["next_moderation_sample_at"] = (
+                next_sample_at.isoformat() if next_sample_at else None
+            )
+        else:
+            payload["join_gate_status"] = (
+                "passed" if assessment.decision == "pass" else "review"
+            )
+            payload["peer_blurred"] = peer_blurred_out
+            payload["waiting_for_peer"] = waiting_for_peer
         if incident_id is not None:
             payload["incident_id"] = str(incident_id)
         if assessment.decision == "review":
@@ -1313,12 +1425,13 @@ def create_app(
         """Client/browser T=0s join-gate snapshot submission before unblurring."""
         if actor.role != "caller" or actor.session_id != session_id:
             raise HTTPException(403, "Only the session caller can submit a join-gate frame")
-        return await _execute_join_gate(
+        return await _execute_moderation_frame(
             request=request,
             session_id=session_id,
             tenant_id=actor.tenant_id,
             frame_b64=body.frame_b64,
             content_type=body.content_type,
+            mode="join_gate",
         )
 
     @app.post(
@@ -1331,13 +1444,158 @@ def create_app(
         request: Request,
     ):
         """Server-side SFU frame-capture worker hook for join-gate or periodic moderation."""
-        return await _execute_join_gate(
+        return await _execute_moderation_frame(
             request=request,
             session_id=session_id,
             tenant_id=None,
             frame_b64=body.frame_b64,
             content_type=body.content_type,
             stage=body.stage,
+            mode="join_gate",
+        )
+
+    # ---------- 6b-2. Adaptive Periodic Moderation (Blueprint §4 stages 2-4 & §7 Phase 2) ----------
+
+    @app.get(
+        "/v1/admin/moderation/due-samples",
+        dependencies=[Depends(require_admin)],
+    )
+    async def list_due_moderation_samples(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        """Pull queue for the SFU capture worker: active sessions whose
+        next_moderation_sample_at is due (or never initialized), each with its
+        target cadence and sampling stage."""
+        async with request.app.state.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT s.id, s.tenant_id, s.requester_id, s.state, s.room_name,
+                       s.moderation_cadence_seconds, s.next_moderation_sample_at,
+                       s.moderation_burst_until, s.client_flag_count,
+                       s.join_gate_status, s.peer_blurred
+                FROM sessions s
+                WHERE s.state IN ('queued', 'matched', 'connecting', 'active')
+                  AND (
+                      s.next_moderation_sample_at IS NULL
+                      OR s.next_moderation_sample_at <= NOW()
+                  )
+                ORDER BY COALESCE(s.next_moderation_sample_at, s.created_at) ASC
+                LIMIT $1
+                """,
+                limit,
+            )
+            out = []
+            for r in rows:
+                cadence, burst_active = await _resolve_periodic_cadence(
+                    conn,
+                    requester_id=r["requester_id"],
+                    burst_until=r["moderation_burst_until"],
+                    client_flag_count=r["client_flag_count"],
+                    settings=request.app.state.settings,
+                )
+                out.append(
+                    {
+                        "session_id": str(r["id"]),
+                        "tenant_id": str(r["tenant_id"]),
+                        "state": r["state"],
+                        "room_name": r["room_name"],
+                        "cadence_seconds": cadence,
+                        "stage": "burst_escalated" if burst_active else "periodic",
+                        "next_moderation_sample_at": (
+                            r["next_moderation_sample_at"].isoformat()
+                            if r["next_moderation_sample_at"]
+                            else None
+                        ),
+                        "moderation_burst_until": (
+                            r["moderation_burst_until"].isoformat()
+                            if r["moderation_burst_until"]
+                            else None
+                        ),
+                        "client_flag_count": r["client_flag_count"],
+                        "join_gate_status": r["join_gate_status"],
+                        "peer_blurred": r["peer_blurred"],
+                    }
+                )
+        return {"sessions": out}
+
+    class ModerationFlagRequest(BaseModel):
+        reason: str = Field(default="client_edge_prefilter", max_length=128)
+        source: str = Field(default="client_edge_prefilter", max_length=64)
+
+    @app.post("/v1/sessions/{session_id}/moderation/flag")
+    async def flag_session_moderation(
+        session_id: UUID,
+        body: ModerationFlagRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Client-side edge pre-filter / text-toxicity escalation trigger.
+
+        Strictly a cost-saving hint: it accelerates server-side sampling to the
+        burst cadence; it never disables or bypasses server-side checks.
+        """
+        if actor.role != "caller" or actor.session_id != session_id:
+            raise HTTPException(
+                403, "Only the session caller can escalate moderation sampling"
+            )
+        cfg = request.app.state.settings
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                UPDATE sessions
+                SET client_flag_count = client_flag_count + 1,
+                    moderation_burst_until = GREATEST(
+                        COALESCE(moderation_burst_until, NOW()),
+                        NOW() + ($3 * INTERVAL '1 second')
+                    ),
+                    next_moderation_sample_at = NOW()
+                WHERE tenant_id = $1 AND id = $2
+                  AND state IN ('queued', 'matched', 'connecting', 'active')
+                RETURNING id, client_flag_count, moderation_burst_until
+                """,
+                actor.tenant_id,
+                session_id,
+                cfg.moderation_burst_window_seconds,
+            )
+            if not row:
+                raise HTTPException(404, "Active session not found")
+        return {
+            "session_id": str(row["id"]),
+            "client_flag_count": row["client_flag_count"],
+            "burst_until": row["moderation_burst_until"].isoformat(),
+            "cadence_seconds": cfg.moderation_burst_cadence_seconds,
+            "stage": "burst_escalated",
+            "server_checks_disabled": False,
+        }
+
+    class AdminPeriodicSampleRequest(JoinGateRequest):
+        stage: Literal["periodic", "burst_escalated", "report_triggered"] = "periodic"
+
+    @app.post(
+        "/v1/admin/sessions/{session_id}/moderation/sample",
+        dependencies=[Depends(require_admin)],
+    )
+    async def admin_submit_moderation_sample(
+        session_id: UUID,
+        body: AdminPeriodicSampleRequest,
+        request: Request,
+    ):
+        """Server-side SFU frame-tap ingest for periodic/adaptive moderation.
+
+        Reuses ModerationGateway.evaluate_join_frame: advances the per-session
+        sampling schedule on pass, escalates to burst on borderline review, and
+        on violation severs the room, rescues the innocent peer, and enforces
+        strikes / NCMEC incidents exactly like the join gate.
+        """
+        return await _execute_moderation_frame(
+            request=request,
+            session_id=session_id,
+            tenant_id=None,
+            frame_b64=body.frame_b64,
+            content_type=body.content_type,
+            stage=body.stage,
+            mode="periodic",
         )
 
     # ---------- 6c. Admin Moderation: CSAM Hash Registry & Incident Queue ----------

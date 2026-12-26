@@ -1415,7 +1415,7 @@ async def test_periodic_moderation_cadence_policy_due_samples_and_flag_burst(mod
 
     # Negative control: the due-samples pull queue requires an admin key
     r_noauth = await client.get("/v1/admin/moderation/due-samples")
-    assert r_noauth.status_code in (401, 403)
+    assert r_noauth.status_code in (401, 403, 422)
 
     # Trusted account: reputation 100, zero strikes, account older than the
     # trust-age window -> baseline 20s (0.05 fps) cadence

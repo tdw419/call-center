@@ -78,6 +78,48 @@ def phash_hamming_distance(a: int, b: int) -> int:
     return ((a ^ b) & ((1 << 64) - 1)).bit_count()
 
 
+def compute_moderation_cadence_seconds(
+    *,
+    reputation_score: int | None,
+    strike_count: int = 0,
+    banned_at: Any | None = None,
+    account_age_seconds: float | None = None,
+    burst_active: bool = False,
+    client_flag_count: int = 0,
+    trusted_reputation_threshold: int = 80,
+    trust_account_age_seconds: float = 3600.0,
+    trusted_cadence_seconds: int = 20,
+    lowtrust_cadence_seconds: int = 2,
+    burst_cadence_seconds: int = 1,
+) -> int:
+    """Adaptive periodic moderation cadence policy (Blueprint §7 Phase 2).
+
+    - Burst window (client pre-filter flag / abuse report / text-toxicity
+      trigger) -> fastest cadence (default 1s, 1.0 fps). Never disables
+      server-side checks; only escalates sampling frequency.
+    - Trusted user (reputation >= threshold, zero strikes, not banned, and
+      account older than the trust-age window) -> baseline 20s (0.05 fps).
+    - New / low-trust accounts -> 2s (0.5 fps).
+    - Non-public sessions without a reputation record default to the trusted
+      baseline (company employees and signed invite callers are pre-vetted).
+    """
+    if burst_active or client_flag_count > 0:
+        return burst_cadence_seconds
+    if (
+        reputation_score is None
+        or reputation_score >= trusted_reputation_threshold
+    ) and strike_count <= 0 and banned_at is None:
+        if reputation_score is None:
+            return trusted_cadence_seconds
+        if (
+            account_age_seconds is not None
+            and account_age_seconds < trust_account_age_seconds
+        ):
+            return lowtrust_cadence_seconds
+        return trusted_cadence_seconds
+    return lowtrust_cadence_seconds
+
+
 def _paeth(a: int, b: int, c: int) -> int:
     p = a + b - c
     pa = abs(p - a)
