@@ -6,6 +6,7 @@ register -> enqueue -> pre-match join gate -> (tick + poll until joinable) -> mi
 
 import asyncio
 import base64
+import os
 import struct
 import sys
 import zlib
@@ -26,7 +27,9 @@ from call_center.config import Settings  # noqa: E402
 from call_center.livekit_client import LiveKitGateway  # noqa: E402
 
 ADMIN = {"X-Admin-API-Key": "dev-admin-api-key"}
-DB_URL = "postgresql://jericho@/call_center?host=/var/run/postgresql"
+DB_URL = os.environ.get(
+    "DATABASE_URL", "postgresql:///call_center?host=/var/run/postgresql"
+)
 
 
 def _make_clean_png(seed_byte: int) -> str:

@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac as hmac_mod
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -27,7 +28,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from call_center.config import Settings  # noqa: E402
 
-TEST_DB_URL = "postgresql://jericho@/call_center?host=/var/run/postgresql"
+TEST_DB_URL = os.environ.get(
+    "DATABASE_URL", "postgresql:///call_center?host=/var/run/postgresql"
+)
 ADMIN_HEADERS = {"X-Admin-API-Key": "dev-admin-api-key"}
 TURN_SECRET = "turn-shared-secret-at-least-32-characters!!"
 

@@ -62,7 +62,7 @@ class Settings:
         return cls(
             database_url=os.environ.get(
                 "DATABASE_URL",
-                "postgresql://jericho@/call_center?host=/var/run/postgresql",
+                "postgresql:///call_center?host=/var/run/postgresql",
             ),
             app_jwt_secret=os.environ.get(
                 "APP_JWT_SECRET",

@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -40,7 +41,9 @@ from seed import (  # noqa: E402
     seed,
 )
 
-TEST_DB_URL = "postgresql://jericho@/call_center?host=/var/run/postgresql"
+TEST_DB_URL = os.environ.get(
+    "DATABASE_URL", "postgresql:///call_center?host=/var/run/postgresql"
+)
 ADMIN_HEADERS = {"X-Admin-API-Key": "dev-admin-api-key"}
 
 

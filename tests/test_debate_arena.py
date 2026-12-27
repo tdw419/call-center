@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -28,7 +29,9 @@ from call_center.moderation import ModerationGateway, StubFrameClassifier  # noq
 from migrate import apply_migrations  # noqa: E402
 from seed import seed  # noqa: E402
 
-TEST_DB_URL = "postgresql://jericho@/call_center?host=/var/run/postgresql"
+TEST_DB_URL = os.environ.get(
+    "DATABASE_URL", "postgresql:///call_center?host=/var/run/postgresql"
+)
 ADMIN_HEADERS = {"X-Admin-API-Key": "dev-admin-api-key"}
 
 
