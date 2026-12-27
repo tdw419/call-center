@@ -115,17 +115,60 @@
         "tests/test_end_to_end.py"
       ],
       "difficulty": "medium"
+    },
+    "r7": {
+      "status": "LANDED",
+      "title": "Ranked 1:1 Debate Arena, ladder punch-up matchmaking, and pluggable AI judge (retroactive)",
+      "ticket": ".factory/tickets/r7_debate_arena.md",
+      "receipt": ".factory/receipts/r7_debate_arena.md",
+      "claimed_by": "operator-direct-retroactive",
+      "opened": "2026-12-27T12:44:53.000321+00:00",
+      "claimed_at": "2026-12-27T12:44:53.043253+00:00",
+      "landed_at": "2026-12-27T12:44:53.043240+00:00",
+      "commit": "2a52fcbe0efdf0ddb33f9c71764b817a286939a0",
+      "files": [
+        "migrations/008_debate_arena.sql",
+        "src/call_center/debate.py",
+        "src/call_center/routing.py",
+        "src/call_center/app.py",
+        "src/call_center/config.py",
+        "scripts/seed.py",
+        "tests/test_debate_arena.py"
+      ],
+      "difficulty": "medium"
+    },
+    "r8": {
+      "status": "LANDED",
+      "title": "Human-curated visible chaperone matchmaking and persistent SMS/WhatsApp WebSocket messaging (retroactive)",
+      "ticket": ".factory/tickets/r8_chaperone_and_messaging.md",
+      "receipt": ".factory/receipts/r8_chaperone_and_messaging.md",
+      "claimed_by": "operator-direct-retroactive",
+      "opened": "2026-12-27T12:44:53.086047+00:00",
+      "claimed_at": "2026-12-27T12:44:53.130614+00:00",
+      "landed_at": "2026-12-27T12:44:53.130602+00:00",
+      "commit": "899659ee3c8565fcd5813b4f19cd80df85270497",
+      "files": [
+        "migrations/009_chaperone_and_messaging.sql",
+        "src/call_center/auth.py",
+        "src/call_center/messaging.py",
+        "src/call_center/app.py",
+        "scripts/seed.py",
+        "tests/test_chaperone_and_messaging.py"
+      ],
+      "difficulty": "medium"
     }
   },
-  "infra_notes": [],
+  "infra_notes": [
+    "2026-12-27: Retroactive provenance receipts filed for direct operator-requested builds r7 (2a52fcb, Debate Arena) and r8 (899659e, Chaperone + Messaging), plus hygiene/README commit 519bf46. Neither r7 nor r8 had a pre-GREEN RED-first lane leg on disk; both are verified at 45/45 pytest passing."
+  ],
   "rules": [
     "one ticket at a time; claim by setting claimed_by + updating queue_state.json in the same commit as the work",
     "RED-first gates: the negative leg must be shown RED before the fix is trusted",
     "receipt per ticket; the receipt states what PASS does NOT prove; every command fence outside the repository root begins with an explicit `cd <path>`",
     "dependency pins frozen unless a ticket explicitly upgrades them with a receipt",
     "PRE-EXISTING FAILURES: isolate and enumerate them in a dedicated, named baseline before evaluating new gates; exclude each by name so every gate measures only this rung's changes",
-    "WAKE DISCIPLINE: every tick ENDS with a commit, even a decisions-only one (append an infra_notes line if nothing else landed) — a tick that commits nothing leaves the digest unchanged, the next tick is silently suppressed, and the lane dies at its first idle tick",
-    "PACKAGE INSTALLS (operator pre-approval): on a measured missing-dependency wall, record an ASK entry (exact packages + measured reason) in the same commit and proceed — additive installs only, nothing touching repo/git state; non-additive or uncertain needs: record the ask and end the tick",
+    "WAKE DISCIPLINE: every tick ENDS with a commit, even a decisions-only one (append an infra_notes line if nothing else landed) \u2014 a tick that commits nothing leaves the digest unchanged, the next tick is silently suppressed, and the lane dies at its first idle tick",
+    "PACKAGE INSTALLS (operator pre-approval): on a measured missing-dependency wall, record an ASK entry (exact packages + measured reason) in the same commit and proceed \u2014 additive installs only, nothing touching repo/git state; non-additive or uncertain needs: record the ask and end the tick",
     "COMMIT PER SUB-STEP: commit each finished sub-step as it completes (work + queue/log updates together) so any cap or stall loses at most the current sub-step; keep the tree clean between logical units",
     "GATE TIMEOUTS: every gate command runs under an explicit timeout below the scheduler's kill threshold; a suite that genuinely needs longer runs backgrounded with a polled log file",
     "COMMIT SCOPE: enumerate exact paths per commit; stage strictly by explicit filename; out-of-scope dirty files only in a separate commit naming provenance"
