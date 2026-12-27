@@ -50,6 +50,12 @@ class Settings:
     network_flagged_subnet_reputation_cap: int = 40
     network_subnet_risk_ban_hours: int = 24
     network_flagged_subnet_burst_minutes: int = 60
+    # Debate Arena: pluggable debate judge (stub | openai_compat)
+    debate_judge_provider: str = "stub"
+    debate_judge_api_url: str = ""
+    debate_judge_api_key: str = ""
+    debate_judge_model: str = "gpt-4o-mini"
+    debate_judge_timeout_seconds: float = 15.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -161,5 +167,14 @@ class Settings:
             ),
             network_flagged_subnet_burst_minutes=int(
                 os.environ.get("NETWORK_FLAGGED_SUBNET_BURST_MINUTES", "60")
+            ),
+            debate_judge_provider=os.environ.get(
+                "DEBATE_JUDGE_PROVIDER", "stub"
+            ).lower(),
+            debate_judge_api_url=os.environ.get("DEBATE_JUDGE_API_URL", ""),
+            debate_judge_api_key=os.environ.get("DEBATE_JUDGE_API_KEY", ""),
+            debate_judge_model=os.environ.get("DEBATE_JUDGE_MODEL", "gpt-4o-mini"),
+            debate_judge_timeout_seconds=float(
+                os.environ.get("DEBATE_JUDGE_TIMEOUT_SECONDS", "15.0")
             ),
         )

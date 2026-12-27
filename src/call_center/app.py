@@ -25,6 +25,14 @@ from call_center.auth import (
     subnet_of_ip,
 )
 from call_center.config import Settings
+from call_center.debate import (
+    DebateJudge,
+    build_debate_judge,
+    ensure_debate_profile,
+    level_name,
+    next_level_points,
+    settle_debate_match_tx,
+)
 from call_center.ed25519 import ed25519_verify
 from call_center.livekit_client import (
     LiveKitGateway,
@@ -122,6 +130,7 @@ def create_app(
     settings: Settings | None = None,
     livekit_gateway: LiveKitGateway | None = None,
     moderation_gateway: ModerationGateway | None = None,
+    debate_judge: DebateJudge | None = None,
 ) -> FastAPI:
     cfg = settings or Settings.from_env()
     if cfg.require_wss_in_prod:
@@ -130,12 +139,14 @@ def create_app(
         cfg.livekit_url, cfg.livekit_api_key, cfg.livekit_api_secret
     )
     mod_gw = moderation_gateway or build_moderation_gateway(cfg)
+    judge_gw = debate_judge or build_debate_judge(cfg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = cfg
         app.state.livekit = lk_gw
         app.state.moderation = mod_gw
+        app.state.debate_judge = judge_gw
         app.state.pool = await asyncpg.create_pool(
             cfg.database_url, min_size=2, max_size=20
         )
@@ -3177,6 +3188,647 @@ def create_app(
             "joined_participants": list(s["joined_participants"]),
             "context": json.loads(s["context"]) if isinstance(s["context"], str) else s["context"],
             "topics": list(s["topics"]),
+        }
+
+    # ---------- 12. Ranked 1:1 Debate Arena & Ladder ----------
+
+    def _serialize_debate_profile(row: Any) -> dict[str, Any]:
+        return {
+            "user_id": str(row["user_id"]),
+            "points": int(row["points"]),
+            "level": int(row["level"]),
+            "level_name": level_name(int(row["level"])),
+            "next_level_points": next_level_points(int(row["points"])),
+            "wins": int(row["wins"]),
+            "losses": int(row["losses"]),
+            "draws": int(row["draws"]),
+            "win_streak": int(row["win_streak"]),
+            "best_streak": int(row["best_streak"]),
+            "challenge_up_active": bool(row["challenge_up_active"]),
+            "last_opponent_points": row["last_opponent_points"],
+        }
+
+    @app.get("/v1/debate/profile")
+    async def get_debate_profile(
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if not actor.user_id:
+            raise HTTPException(403, "User identity required for debate profile")
+        async with request.app.state.pool.acquire() as conn:
+            prof = await ensure_debate_profile(conn, actor.user_id)
+        return _serialize_debate_profile(prof)
+
+    @app.get("/v1/debate/leaderboard")
+    async def get_debate_leaderboard(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=100),
+    ):
+        async with request.app.state.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT dp.user_id, pu.display_name, dp.points, dp.level,
+                       dp.wins, dp.losses, dp.draws, dp.win_streak, dp.best_streak
+                FROM debate_profiles dp
+                JOIN public_users pu ON pu.id = dp.user_id
+                WHERE pu.banned_at IS NULL
+                ORDER BY dp.points DESC, dp.wins DESC, dp.updated_at ASC
+                LIMIT $1
+                """,
+                limit,
+            )
+        return {
+            "leaderboard": [
+                {
+                    "rank": idx + 1,
+                    "user_id": str(r["user_id"]),
+                    "display_name": r["display_name"],
+                    "points": int(r["points"]),
+                    "level": int(r["level"]),
+                    "level_name": level_name(int(r["level"])),
+                    "wins": int(r["wins"]),
+                    "losses": int(r["losses"]),
+                    "draws": int(r["draws"]),
+                    "win_streak": int(r["win_streak"]),
+                    "best_streak": int(r["best_streak"]),
+                }
+                for idx, r in enumerate(rows)
+            ]
+        }
+
+    class DebateEnqueueRequest(BaseModel):
+        topics: list[str] = Field(default_factory=lambda: ["technology"], max_length=5)
+        motion: str | None = Field(default=None, max_length=240)
+        challenge_higher: bool = False
+
+    @app.post("/v1/debate/enqueue")
+    async def debate_enqueue(
+        body: DebateEnqueueRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Enqueue an authenticated 18+ public user into the ranked public-debate ladder."""
+        if actor.role != "public_user" or not actor.user_id:
+            raise HTTPException(403, "Requires public_user token from /v1/public/register")
+
+        clean_topics = [t.strip().lower()[:32] for t in body.topics if t.strip()]
+        if not clean_topics:
+            clean_topics = ["general"]
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            user = await conn.fetchrow(
+                """
+                SELECT id, age_verified_18, banned_at, cooldown_until,
+                       reputation_score, created_at
+                FROM public_users
+                WHERE id = $1
+                """,
+                actor.user_id,
+            )
+            if not user or not user["age_verified_18"]:
+                raise HTTPException(403, "Unverified public user")
+            if user["banned_at"] is not None:
+                raise HTTPException(403, "Account is banned")
+            if user["cooldown_until"] and user["cooldown_until"] > datetime.now(timezone.utc):
+                raise HTTPException(429, "Account is in moderation cooldown")
+
+            if not await check_roulette_rate(
+                conn,
+                tenant_id=actor.tenant_id,
+                requester_id=actor.user_id,
+                max_sessions=request.app.state.settings.roulette_rate_max_sessions,
+                window_seconds=request.app.state.settings.roulette_rate_window_seconds,
+            ):
+                raise HTTPException(
+                    429,
+                    "Roulette rate limit: too many queue tickets; slow down",
+                )
+
+            q = await conn.fetchrow(
+                """
+                SELECT q.id, q.tenant_id, q.initial_mode, q.join_gate_mode, rp.recording_mode
+                FROM queues q
+                JOIN tenants t ON t.id = q.tenant_id
+                JOIN retention_policies rp
+                  ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+                WHERE q.tenant_id = $1
+                  AND t.tenant_type = 'public_pool'
+                  AND q.name = 'public-debate'
+                  AND q.is_debate_queue = TRUE
+                """,
+                actor.tenant_id,
+            )
+            if not q:
+                raise HTTPException(404, "Public debate queue not found")
+
+            prof = await ensure_debate_profile(conn, actor.user_id)
+            challenge_up = bool(body.challenge_higher or prof["challenge_up_active"])
+            ctx: dict[str, Any] = {"mode": "debate"}
+            if body.motion and body.motion.strip():
+                ctx["motion"] = body.motion.strip()[:240]
+
+            consent_status = (
+                "not_required" if q["recording_mode"] == "disabled" else "pending"
+            )
+            join_gate_status, peer_blurred = _initial_join_gate(q["join_gate_mode"])
+            cfg = request.app.state.settings
+            cadence_s = compute_moderation_cadence_seconds(
+                reputation_score=user["reputation_score"],
+                account_age_seconds=(
+                    datetime.now(timezone.utc) - user["created_at"]
+                ).total_seconds(),
+                burst_active=False,
+                trusted_reputation_threshold=cfg.moderation_trusted_reputation_threshold,
+                trust_account_age_seconds=cfg.moderation_trust_account_age_seconds,
+                trusted_cadence_seconds=cfg.moderation_trusted_cadence_seconds,
+                lowtrust_cadence_seconds=cfg.moderation_lowtrust_cadence_seconds,
+                burst_cadence_seconds=cfg.moderation_burst_cadence_seconds,
+            )
+
+            session = await conn.fetchrow(
+                """
+                INSERT INTO sessions (
+                    tenant_id, queue_id, requester_id, topics, context,
+                    caller_consent_status, agent_consent_status, consent_status,
+                    join_gate_status, peer_blurred, challenge_up,
+                    moderation_cadence_seconds
+                )
+                VALUES ($1, $2, $3, $4, $5::jsonb, $6, 'not_required', $6, $7, $8, $9, $10)
+                RETURNING id, state, join_gate_status, peer_blurred, challenge_up
+                """,
+                q["tenant_id"],
+                q["id"],
+                actor.user_id,
+                clean_topics,
+                json.dumps(ctx),
+                consent_status,
+                join_gate_status,
+                peer_blurred,
+                challenge_up,
+                cadence_s,
+            )
+
+        session_jwt = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=q["tenant_id"],
+                session_id=session["id"],
+                user_id=actor.user_id,
+                identity=f"caller_{session['id']}",
+                role="caller",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "session_id": str(session["id"]),
+            "session_token": session_jwt,
+            "state": session["state"],
+            "initial_mode": q["initial_mode"],
+            "join_gate_mode": q["join_gate_mode"],
+            "join_gate_status": session["join_gate_status"],
+            "peer_blurred": session["peer_blurred"],
+            "challenge_up": session["challenge_up"],
+            "topics": clean_topics,
+            "profile": _serialize_debate_profile(prof),
+        }
+
+    @app.get("/v1/debate/matches/by-session/{session_id}")
+    async def get_debate_match_by_session(
+        session_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role != "caller" or actor.session_id != session_id:
+            raise HTTPException(403, "Token not scoped to this session")
+
+        async with request.app.state.pool.acquire() as conn:
+            m = await conn.fetchrow(
+                """
+                SELECT dm.*,
+                       pu_pro.display_name AS pro_name,
+                       pu_con.display_name AS con_name
+                FROM debate_matches dm
+                JOIN public_users pu_pro ON pu_pro.id = dm.pro_user_id
+                JOIN public_users pu_con ON pu_con.id = dm.con_user_id
+                WHERE dm.tenant_id = $1
+                  AND (dm.pro_session_id = $2 OR dm.con_session_id = $2)
+                ORDER BY dm.created_at DESC
+                LIMIT 1
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+            if not m:
+                raise HTTPException(404, "No debate match found for session")
+
+            args = await conn.fetch(
+                """
+                SELECT id, side, round_number, body, created_at
+                FROM debate_arguments
+                WHERE match_id = $1
+                ORDER BY round_number ASC, created_at ASC
+                """,
+                m["id"],
+            )
+
+        your_side = "pro" if m["pro_session_id"] == session_id else "con"
+        is_pro = your_side == "pro"
+        feedback = (
+            json.loads(m["judge_feedback"])
+            if isinstance(m["judge_feedback"], str)
+            else m["judge_feedback"]
+        )
+        return {
+            "match_id": str(m["id"]),
+            "room_name": m["room_name"],
+            "status": m["status"],
+            "topic": m["topic"],
+            "motion": m["motion"],
+            "max_rounds": m["max_rounds"],
+            "your_side": your_side,
+            "pro_session_id": str(m["pro_session_id"]),
+            "con_session_id": str(m["con_session_id"]),
+            "your_starting_points": m["pro_starting_points"] if is_pro else m["con_starting_points"],
+            "your_starting_level": m["pro_starting_level"] if is_pro else m["con_starting_level"],
+            "opponent_display_name": m["con_name"] if is_pro else m["pro_name"],
+            "opponent_starting_points": m["con_starting_points"] if is_pro else m["pro_starting_points"],
+            "opponent_starting_level": m["con_starting_level"] if is_pro else m["pro_starting_level"],
+            "opponent_starting_level_name": level_name(
+                m["con_starting_level"] if is_pro else m["pro_starting_level"]
+            ),
+            "winner_side": m["winner_side"],
+            "you_won": m["winner_side"] == your_side,
+            "resolution_type": m["resolution_type"],
+            "pro_score": m["pro_score"],
+            "con_score": m["con_score"],
+            "pro_points_delta": m["pro_points_delta"],
+            "con_points_delta": m["con_points_delta"],
+            "your_points_delta": m["pro_points_delta"] if is_pro else m["con_points_delta"],
+            "judge_provider": m["judge_provider"],
+            "judge_feedback": feedback,
+            "challenge_next_level_unlocked": (
+                m["status"] == "completed" and m["winner_side"] == your_side
+            ),
+            "arguments": [
+                {
+                    "id": str(a["id"]),
+                    "side": a["side"],
+                    "round_number": a["round_number"],
+                    "body": a["body"],
+                    "created_at": a["created_at"].isoformat(),
+                }
+                for a in args
+            ],
+        }
+
+    class DebateArgumentRequest(BaseModel):
+        round_number: int = Field(..., ge=1, le=5)
+        body: str = Field(..., min_length=1, max_length=2000)
+
+    @app.post("/v1/debate/matches/{match_id}/arguments")
+    async def submit_debate_argument(
+        match_id: UUID,
+        body: DebateArgumentRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role != "caller" or not actor.session_id or not actor.user_id:
+            raise HTTPException(403, "Requires caller session token")
+
+        clean_body = body.body.strip()
+        if not clean_body:
+            raise HTTPException(400, "Argument body cannot be blank")
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            m = await conn.fetchrow(
+                """
+                SELECT id, tenant_id, status, max_rounds, pro_session_id, con_session_id
+                FROM debate_matches
+                WHERE tenant_id = $1 AND id = $2
+                FOR UPDATE
+                """,
+                actor.tenant_id,
+                match_id,
+            )
+            if not m:
+                raise HTTPException(404, "Debate match not found")
+            if m["status"] != "active":
+                raise HTTPException(409, f"Debate match is '{m['status']}', not accepting arguments")
+            if body.round_number > m["max_rounds"]:
+                raise HTTPException(400, f"round_number exceeds max_rounds ({m['max_rounds']})")
+
+            if actor.session_id == m["pro_session_id"]:
+                side = "pro"
+            elif actor.session_id == m["con_session_id"]:
+                side = "con"
+            else:
+                raise HTTPException(403, "Session is not a participant in this debate match")
+
+            arg_id = await conn.fetchval(
+                """
+                INSERT INTO debate_arguments (match_id, session_id, user_id, side, round_number, body)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (match_id, side, round_number)
+                DO UPDATE SET body = EXCLUDED.body, created_at = NOW()
+                RETURNING id
+                """,
+                match_id,
+                actor.session_id,
+                actor.user_id,
+                side,
+                body.round_number,
+                clean_body,
+            )
+
+        return {
+            "argument_id": str(arg_id),
+            "match_id": str(match_id),
+            "side": side,
+            "round_number": body.round_number,
+            "body": clean_body,
+        }
+
+    @app.post("/v1/debate/matches/{match_id}/concede")
+    async def concede_debate_match(
+        match_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Forfeit the debate cleanly; awards victory, points, and next-level challenge to opponent."""
+        if actor.role != "caller" or not actor.session_id:
+            raise HTTPException(403, "Requires caller session token")
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            m = await conn.fetchrow(
+                """
+                SELECT *
+                FROM debate_matches
+                WHERE tenant_id = $1 AND id = $2
+                FOR UPDATE
+                """,
+                actor.tenant_id,
+                match_id,
+            )
+            if not m:
+                raise HTTPException(404, "Debate match not found")
+            if m["status"] != "active":
+                raise HTTPException(409, f"Debate match already '{m['status']}'")
+
+            if actor.session_id == m["pro_session_id"]:
+                winner_side = "con"
+                conceded_by = "pro"
+            elif actor.session_id == m["con_session_id"]:
+                winner_side = "pro"
+                conceded_by = "con"
+            else:
+                raise HTTPException(403, "Session is not a participant in this debate match")
+
+            settlement = await settle_debate_match_tx(
+                conn,
+                match_row=m,
+                winner_side=winner_side,
+                resolution_type="concession",
+                pro_score=100 if winner_side == "pro" else 0,
+                con_score=100 if winner_side == "con" else 0,
+                judge_provider="concession",
+                judge_feedback={
+                    "conceded_by": conceded_by,
+                    "reasoning": f"{conceded_by.upper()} conceded the debate; {winner_side.upper()} wins.",
+                    "feedback_pro": "Strong persuasion — ready to challenge the next level!"
+                    if winner_side == "pro"
+                    else "Sportsmanlike concession — review the opponent's winning argument and queue again.",
+                    "feedback_con": "Strong persuasion — ready to challenge the next level!"
+                    if winner_side == "con"
+                    else "Sportsmanlike concession — review the opponent's winning argument and queue again.",
+                },
+            )
+        return settlement
+
+    @app.post("/v1/debate/matches/{match_id}/judge")
+    async def judge_debate_match(
+        match_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Adjudicate a debate via the pluggable DebateJudgeGateway, award points, and unlock ladder climb."""
+        if actor.role != "caller" or not actor.session_id:
+            raise HTTPException(403, "Requires caller session token")
+
+        # Load match + arguments outside write lock before invoking external/LLM judge
+        async with request.app.state.pool.acquire() as conn:
+            pre = await conn.fetchrow(
+                """
+                SELECT id, tenant_id, motion, status, pro_session_id, con_session_id
+                FROM debate_matches
+                WHERE tenant_id = $1 AND id = $2
+                """,
+                actor.tenant_id,
+                match_id,
+            )
+            if not pre:
+                raise HTTPException(404, "Debate match not found")
+            if actor.session_id not in (pre["pro_session_id"], pre["con_session_id"]):
+                raise HTTPException(403, "Session is not a participant in this debate match")
+            if pre["status"] != "active":
+                raise HTTPException(409, f"Debate match already '{pre['status']}'")
+
+            arg_rows = await conn.fetch(
+                """
+                SELECT side, round_number, body
+                FROM debate_arguments
+                WHERE match_id = $1
+                ORDER BY round_number ASC, created_at ASC
+                """,
+                match_id,
+            )
+
+        if not arg_rows:
+            raise HTTPException(400, "Submit at least one argument before requesting a verdict")
+
+        pro_args = [dict(r) for r in arg_rows if r["side"] == "pro"]
+        con_args = [dict(r) for r in arg_rows if r["side"] == "con"]
+        verdict = await request.app.state.debate_judge.judge(
+            motion=pre["motion"],
+            pro_arguments=pro_args,
+            con_arguments=con_args,
+        )
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            m = await conn.fetchrow(
+                """
+                SELECT *
+                FROM debate_matches
+                WHERE tenant_id = $1 AND id = $2
+                FOR UPDATE
+                """,
+                actor.tenant_id,
+                match_id,
+            )
+            if not m or m["status"] != "active":
+                raise HTTPException(409, "Debate match was already settled")
+
+            settlement = await settle_debate_match_tx(
+                conn,
+                match_row=m,
+                winner_side=verdict.winner_side,
+                resolution_type="draw" if verdict.winner_side == "draw" else "ai_judge",
+                pro_score=verdict.pro_score,
+                con_score=verdict.con_score,
+                judge_provider=verdict.provider,
+                judge_feedback={
+                    "rubric": verdict.rubric,
+                    "feedback_pro": verdict.feedback_pro,
+                    "feedback_con": verdict.feedback_con,
+                    "reasoning": verdict.reasoning,
+                    "raw_summary": verdict.raw_summary,
+                },
+            )
+        return settlement
+
+    class ChallengeNextRequest(BaseModel):
+        topics: list[str] | None = Field(default=None, max_length=5)
+        motion: str | None = Field(default=None, max_length=240)
+
+    @app.post("/v1/debate/matches/{match_id}/challenge-next")
+    async def challenge_next_debate_level(
+        match_id: UUID,
+        body: ChallengeNextRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Winner's one-click ladder climb: closes current match session and re-queues with challenge_up=TRUE."""
+        if actor.role != "caller" or not actor.session_id or not actor.user_id:
+            raise HTTPException(403, "Requires caller session token")
+
+        room_to_close: str | None = None
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            m = await conn.fetchrow(
+                """
+                SELECT dm.*, s.queue_id, s.topics AS session_topics, q.join_gate_mode, q.initial_mode
+                FROM debate_matches dm
+                JOIN sessions s ON s.tenant_id = dm.tenant_id AND s.id = $3
+                JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                WHERE dm.tenant_id = $1 AND dm.id = $2
+                FOR UPDATE OF dm
+                """,
+                actor.tenant_id,
+                match_id,
+                actor.session_id,
+            )
+            if not m:
+                raise HTTPException(404, "Debate match not found")
+            if actor.session_id not in (m["pro_session_id"], m["con_session_id"]):
+                raise HTTPException(403, "Session is not a participant in this debate match")
+            if m["status"] != "completed":
+                raise HTTPException(409, "Complete the debate before challenging the next level")
+            if m["winner_user_id"] != actor.user_id:
+                raise HTTPException(403, "Only the debate winner unlocks Challenge Next Level")
+
+            user = await conn.fetchrow(
+                """
+                SELECT id, banned_at, cooldown_until, reputation_score, created_at
+                FROM public_users
+                WHERE id = $1
+                """,
+                actor.user_id,
+            )
+            if not user or user["banned_at"] is not None:
+                raise HTTPException(403, "Account is banned")
+            if user["cooldown_until"] and user["cooldown_until"] > datetime.now(timezone.utc):
+                raise HTTPException(429, "Account is in moderation cooldown")
+
+            if not await check_roulette_rate(
+                conn,
+                tenant_id=actor.tenant_id,
+                requester_id=actor.user_id,
+                max_sessions=request.app.state.settings.roulette_rate_max_sessions,
+                window_seconds=request.app.state.settings.roulette_rate_window_seconds,
+            ):
+                raise HTTPException(429, "Debate queue rate limit exceeded; try again shortly")
+
+            room_to_close = m["room_name"]
+            await conn.execute(
+                """
+                UPDATE sessions
+                SET state = 'ended', ended_at = COALESCE(ended_at, NOW()), reserved_until = NULL
+                WHERE tenant_id = $1 AND id IN ($2, $3) AND state NOT IN ('ended', 'abandoned')
+                """,
+                actor.tenant_id,
+                m["pro_session_id"],
+                m["con_session_id"],
+            )
+
+            next_topics = (
+                [t.strip().lower()[:32] for t in body.topics if t.strip()]
+                if body.topics is not None
+                else list(m["session_topics"] or ["general"])
+            ) or ["general"]
+            ctx: dict[str, Any] = {"mode": "debate", "previous_match_id": str(match_id)}
+            if body.motion and body.motion.strip():
+                ctx["motion"] = body.motion.strip()[:240]
+
+            join_gate_status, peer_blurred = _initial_join_gate(m["join_gate_mode"])
+            cfg = request.app.state.settings
+            cadence_s = compute_moderation_cadence_seconds(
+                reputation_score=user["reputation_score"],
+                account_age_seconds=(
+                    datetime.now(timezone.utc) - user["created_at"]
+                ).total_seconds(),
+                burst_active=False,
+                trusted_reputation_threshold=cfg.moderation_trusted_reputation_threshold,
+                trust_account_age_seconds=cfg.moderation_trust_account_age_seconds,
+                trusted_cadence_seconds=cfg.moderation_trusted_cadence_seconds,
+                lowtrust_cadence_seconds=cfg.moderation_lowtrust_cadence_seconds,
+                burst_cadence_seconds=cfg.moderation_burst_cadence_seconds,
+            )
+
+            new_s = await conn.fetchrow(
+                """
+                INSERT INTO sessions (
+                    tenant_id, queue_id, requester_id, topics, context,
+                    caller_consent_status, agent_consent_status, consent_status,
+                    join_gate_status, peer_blurred, challenge_up,
+                    moderation_cadence_seconds
+                )
+                VALUES ($1, $2, $3, $4, $5::jsonb, 'not_required', 'not_required', 'not_required', $6, $7, TRUE, $8)
+                RETURNING id, state, join_gate_status, peer_blurred, challenge_up
+                """,
+                actor.tenant_id,
+                m["queue_id"],
+                actor.user_id,
+                next_topics,
+                json.dumps(ctx),
+                join_gate_status,
+                peer_blurred,
+                cadence_s,
+            )
+            prof = await ensure_debate_profile(conn, actor.user_id)
+
+        if room_to_close:
+            try:
+                await request.app.state.livekit.delete_room(room_name=room_to_close)
+            except Exception:
+                pass
+
+        new_jwt = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=actor.tenant_id,
+                session_id=new_s["id"],
+                user_id=actor.user_id,
+                identity=f"caller_{new_s['id']}",
+                role="caller",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "new_session_id": str(new_s["id"]),
+            "session_token": new_jwt,
+            "state": new_s["state"],
+            "join_gate_mode": m["join_gate_mode"],
+            "join_gate_status": new_s["join_gate_status"],
+            "peer_blurred": new_s["peer_blurred"],
+            "challenge_up": True,
+            "topics": next_topics,
+            "profile": _serialize_debate_profile(prof),
         }
 
     @app.post("/v1/admin/tick", dependencies=[Depends(require_admin)])

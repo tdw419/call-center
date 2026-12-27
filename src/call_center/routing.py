@@ -2,6 +2,8 @@ from typing import Literal
 import uuid
 import asyncpg
 
+from call_center.debate import ensure_debate_profile, pick_debate_motion
+
 
 ConsentState = Literal["not_required", "pending", "granted", "declined"]
 
@@ -176,17 +178,23 @@ async def run_asymmetric_match_tick(
 async def run_symmetric_match_tick(
     conn: asyncpg.Connection, *, reservation_ttl_seconds: int = 20
 ) -> dict | None:
-    """Pairs two queued users in the same symmetric queue (Public Random OR Company Random)."""
+    """Pairs two queued users in the same symmetric queue (Public Random, Debate Ladder, or Company Random)."""
     async with conn.transaction():
         s1 = await conn.fetchrow(
             """
             SELECT s.id, s.tenant_id, s.queue_id, s.requester_id, s.topics,
-                   s.join_gate_status,
+                   s.join_gate_status, s.challenge_up,
                    s.context->>'department' AS department,
-                   q.repeat_cooldown_hours, q.prefer_different_group, q.join_gate_mode
+                   s.context->>'motion' AS requested_motion,
+                   q.repeat_cooldown_hours, q.prefer_different_group,
+                   q.join_gate_mode, q.is_debate_queue,
+                   COALESCE(dp.points, 0) AS debate_points,
+                   COALESCE(dp.level, 1) AS debate_level
             FROM sessions s
             JOIN queues q
               ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+            LEFT JOIN debate_profiles dp
+              ON dp.user_id = s.requester_id
             WHERE s.state = 'queued'
               AND q.matching_mode = 'symmetric_random'
               AND s.requester_id IS NOT NULL
@@ -232,8 +240,14 @@ async def run_symmetric_match_tick(
 
         s2 = await conn.fetchrow(
             """
-            SELECT s2.id, s2.requester_id, s2.context, s2.join_gate_status
+            SELECT s2.id, s2.requester_id, s2.context, s2.topics,
+                   s2.join_gate_status, s2.challenge_up,
+                   s2.context->>'motion' AS requested_motion,
+                   COALESCE(dp2.points, 0) AS debate_points,
+                   COALESCE(dp2.level, 1) AS debate_level
             FROM sessions s2
+            LEFT JOIN debate_profiles dp2
+              ON dp2.user_id = s2.requester_id
             WHERE s2.tenant_id = $1
               AND s2.queue_id = $2
               AND s2.state = 'queued'
@@ -263,12 +277,28 @@ async def run_symmetric_match_tick(
                     AND mh.last_matched_at > NOW() - make_interval(hours => $5)
               )
             ORDER BY
+              -- Debate ladder punch-up: when s1 won their last debate (challenge_up),
+              -- prioritize opponents with strictly higher points / next level first!
               CASE
-                WHEN $6 THEN (s2.context->>'department' IS DISTINCT FROM $7)::INT
+                WHEN $10 AND $11 THEN (COALESCE(dp2.points, 0) > $12)::INT
+                ELSE 0
+              END DESC,
+              CASE
+                WHEN $10 AND $11 AND COALESCE(dp2.points, 0) > $12
+                  THEN -ABS(COALESCE(dp2.points, 0) - ($12 + 50))
+                WHEN $10 AND $11
+                  THEN COALESCE(dp2.points, 0)
+                WHEN $10
+                  THEN -ABS(COALESCE(dp2.points, 0) - $12)
+                WHEN $6
+                  THEN (s2.context->>'department' IS DISTINCT FROM $7)::INT
                 ELSE COALESCE(array_length(ARRAY(
                     SELECT unnest(s2.topics) INTERSECT SELECT unnest($8::TEXT[])
                 ), 1), 0)
               END DESC,
+              COALESCE(array_length(ARRAY(
+                  SELECT unnest(s2.topics) INTERSECT SELECT unnest($8::TEXT[])
+              ), 1), 0) DESC,
               s2.created_at ASC
             LIMIT 1
             FOR UPDATE OF s2 SKIP LOCKED
@@ -282,6 +312,9 @@ async def run_symmetric_match_tick(
             s1["department"],
             s1["topics"],
             s1["join_gate_mode"],
+            s1["is_debate_queue"],
+            s1["challenge_up"],
+            s1["debate_points"],
         )
         if not s2:
             return None
@@ -326,7 +359,62 @@ async def run_symmetric_match_tick(
             s2["requester_id"],
         )
 
-    return {
+        debate_info: dict | None = None
+        if s1["is_debate_queue"]:
+            p1 = await ensure_debate_profile(conn, s1["requester_id"])
+            p2 = await ensure_debate_profile(conn, s2["requester_id"])
+            req_motion = s1["requested_motion"] or s2["requested_motion"]
+            topic, motion = pick_debate_motion(
+                list(s1["topics"] or []),
+                list(s2["topics"] or []),
+                requested_motion=req_motion,
+                seed_int=uuid.uuid4().int,
+            )
+            match_id = await conn.fetchval(
+                """
+                INSERT INTO debate_matches (
+                    tenant_id, room_name, topic, motion,
+                    pro_session_id, con_session_id,
+                    pro_user_id, con_user_id,
+                    pro_starting_points, con_starting_points,
+                    pro_starting_level, con_starting_level
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                RETURNING id
+                """,
+                s1["tenant_id"],
+                room_name,
+                topic,
+                motion,
+                s1["id"],
+                s2["id"],
+                s1["requester_id"],
+                s2["requester_id"],
+                p1["points"],
+                p2["points"],
+                p1["level"],
+                p2["level"],
+            )
+            # Consume challenge_up_active flag once the winner's punch-up match is assigned
+            if s1["challenge_up"]:
+                await conn.execute(
+                    "UPDATE debate_profiles SET challenge_up_active = FALSE WHERE user_id = $1",
+                    s1["requester_id"],
+                )
+            if s2["challenge_up"]:
+                await conn.execute(
+                    "UPDATE debate_profiles SET challenge_up_active = FALSE WHERE user_id = $1",
+                    s2["requester_id"],
+                )
+            debate_info = {
+                "debate_match_id": str(match_id),
+                "topic": topic,
+                "motion": motion,
+                "pro_session_id": str(s1["id"]),
+                "con_session_id": str(s2["id"]),
+            }
+
+    result = {
         "mode": "symmetric_random",
         "tenant_id": str(s1["tenant_id"]),
         "session_a": str(s1["id"]),
@@ -334,6 +422,9 @@ async def run_symmetric_match_tick(
         "room_name": room_name,
         "peer_blurred": peer_blurred,
     }
+    if debate_info is not None:
+        result.update(debate_info)
+    return result
 
 
 async def reap_expired_reservations(conn: asyncpg.Connection) -> dict[str, int]:

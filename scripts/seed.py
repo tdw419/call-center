@@ -58,6 +58,20 @@ async def seed(database_url: str) -> dict:
                 pub_policy,
             )
 
+            await conn.execute(
+                """
+                INSERT INTO queues
+                  (tenant_id, retention_policy_id, name, matching_mode, initial_mode,
+                   repeat_cooldown_hours, prefer_different_group, join_gate_mode, is_debate_queue)
+                VALUES ($1, $2, 'public-debate', 'symmetric_random', 'chat', 1, FALSE, 'pre_match', TRUE)
+                ON CONFLICT (tenant_id, name)
+                DO UPDATE SET join_gate_mode = EXCLUDED.join_gate_mode,
+                              is_debate_queue = EXCLUDED.is_debate_queue
+                """,
+                PUBLIC_TENANT_ID,
+                pub_policy,
+            )
+
             # 2. Acme Corp company tenant
             await conn.execute(
                 """
