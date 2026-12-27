@@ -13,10 +13,11 @@ from pydantic import BaseModel
 class ActorClaims(BaseModel):
     tenant_id: UUID
     identity: str
-    role: Literal["caller", "agent", "supervisor", "public_user", "employee"]
+    role: Literal["caller", "agent", "supervisor", "public_user", "employee", "chaperone"]
     session_id: UUID | None = None
     agent_id: UUID | None = None
     supervisor_id: UUID | None = None
+    chaperone_id: UUID | None = None
     user_id: UUID | None = None
 
 

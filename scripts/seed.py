@@ -19,6 +19,8 @@ ACME_AGENT_ID = UUID("22222222-2222-2222-2222-222222222222")
 ACME_AGENT_USER_ID = UUID("22222222-2222-2222-2222-222222222223")
 ACME_SUPERVISOR_ID = UUID("33333333-3333-3333-3333-333333333333")
 ACME_SUPERVISOR_USER_ID = UUID("33333333-3333-3333-3333-333333333334")
+PUBLIC_CHAPERONE_ID = UUID("44444444-4444-4444-4444-444444444444")
+PUBLIC_CHAPERONE_USER_ID = UUID("44444444-4444-4444-4444-444444444445")
 
 
 async def seed(database_url: str) -> dict:
@@ -70,6 +72,33 @@ async def seed(database_url: str) -> dict:
                 """,
                 PUBLIC_TENANT_ID,
                 pub_policy,
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO queues
+                  (tenant_id, retention_policy_id, name, matching_mode, initial_mode,
+                   repeat_cooldown_hours, prefer_different_group, join_gate_mode, is_debate_queue)
+                VALUES ($1, $2, 'public-chaperoned', 'curated_chaperoned', 'chat', 2, FALSE, 'pre_match', FALSE)
+                ON CONFLICT (tenant_id, name)
+                DO UPDATE SET matching_mode = EXCLUDED.matching_mode,
+                              join_gate_mode = EXCLUDED.join_gate_mode
+                """,
+                PUBLIC_TENANT_ID,
+                pub_policy,
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO chaperones (id, tenant_id, user_id, display_name, bio, active)
+                VALUES ($1, $2, $3, 'Jordan (Lead Matchmaker & Chaperone)',
+                        'Curates thoughtful 1:1 introductions and keeps online meetings clean, respectful, and honest.',
+                        TRUE)
+                ON CONFLICT (tenant_id, user_id) DO NOTHING
+                """,
+                PUBLIC_CHAPERONE_ID,
+                PUBLIC_TENANT_ID,
+                PUBLIC_CHAPERONE_USER_ID,
             )
 
             # 2. Acme Corp company tenant
@@ -161,6 +190,7 @@ async def seed(database_url: str) -> dict:
 
     return {
         "public_tenant_id": str(PUBLIC_TENANT_ID),
+        "public_chaperone_id": str(PUBLIC_CHAPERONE_ID),
         "acme_tenant_id": str(ACME_TENANT_ID),
         "acme_agent_id": str(ACME_AGENT_ID),
         "acme_supervisor_id": str(ACME_SUPERVISOR_ID),

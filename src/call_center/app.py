@@ -11,13 +11,23 @@ from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from call_center.auth import (
     ActorClaims,
+    decode_actor_jwt,
     get_actor,
     hmac_signal,
     issue_actor_jwt,
@@ -38,6 +48,13 @@ from call_center.livekit_client import (
     LiveKitGateway,
     mint_ephemeral_turn_credentials,
     verify_signaling_url,
+)
+from call_center.messaging import (
+    MessagingHub,
+    direct_pair_key,
+    is_blocked_between,
+    persist_message_tx,
+    serialize_message,
 )
 from call_center.moderation import (
     ALLOWED_FRAME_CONTENT_TYPES,
@@ -147,6 +164,7 @@ def create_app(
         app.state.livekit = lk_gw
         app.state.moderation = mod_gw
         app.state.debate_judge = judge_gw
+        app.state.messaging_hub = MessagingHub()
         app.state.pool = await asyncpg.create_pool(
             cfg.database_url, min_size=2, max_size=20
         )
@@ -1137,7 +1155,7 @@ def create_app(
                     actor.agent_id,
                 )
             elif (
-                s["matching_mode"] == "symmetric_random"
+                s["matching_mode"] in ("symmetric_random", "curated_chaperoned")
                 and actor.role == "caller"
                 and s["state"] == "matched"
             ):
@@ -3830,6 +3848,1537 @@ def create_app(
             "topics": next_topics,
             "profile": _serialize_debate_profile(prof),
         }
+
+    # ---------- 13. Human-Curated Matchmaking & Visible Digital Chaperone ----------
+
+    class CreateChaperoneRequest(BaseModel):
+        tenant_id: UUID
+        user_id: UUID
+        display_name: str = Field(..., min_length=2, max_length=80)
+        bio: str = Field(default="", max_length=300)
+
+    @app.post("/v1/admin/chaperones", dependencies=[Depends(require_admin)])
+    async def create_chaperone(body: CreateChaperoneRequest, request: Request):
+        async with request.app.state.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO chaperones (tenant_id, user_id, display_name, bio, active)
+                VALUES ($1, $2, $3, $4, TRUE)
+                ON CONFLICT (tenant_id, user_id)
+                DO UPDATE SET
+                    display_name = EXCLUDED.display_name,
+                    bio = EXCLUDED.bio,
+                    active = TRUE
+                RETURNING id, tenant_id, user_id, display_name, bio, active
+                """,
+                body.tenant_id,
+                body.user_id,
+                body.display_name.strip(),
+                body.bio.strip(),
+            )
+        return {
+            "chaperone_id": str(row["id"]),
+            "tenant_id": str(row["tenant_id"]),
+            "user_id": str(row["user_id"]),
+            "display_name": row["display_name"],
+            "bio": row["bio"],
+            "active": row["active"],
+        }
+
+    @app.post(
+        "/v1/tenants/{tenant_id}/chaperones/{chaperone_id}/token",
+        dependencies=[Depends(require_admin)],
+    )
+    async def issue_chaperone_token(
+        tenant_id: UUID,
+        chaperone_id: UUID,
+        request: Request,
+    ):
+        async with request.app.state.pool.acquire() as conn:
+            chap = await conn.fetchrow(
+                """
+                SELECT id, user_id, display_name, bio
+                FROM chaperones
+                WHERE tenant_id = $1 AND id = $2 AND active = TRUE
+                """,
+                tenant_id,
+                chaperone_id,
+            )
+            if not chap:
+                raise HTTPException(404, "Active chaperone not found for tenant")
+
+        tok = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=tenant_id,
+                chaperone_id=chap["id"],
+                user_id=chap["user_id"],
+                identity=f"chaperone_{chap['id']}",
+                role="chaperone",
+            ),
+            request.app.state.settings.app_jwt_secret,
+            ttl_minutes=240,
+        )
+        return {
+            "chaperone_token": tok,
+            "chaperone_id": str(chap["id"]),
+            "user_id": str(chap["user_id"]),
+            "display_name": chap["display_name"],
+            "identity": f"chaperone_{chap['id']}",
+        }
+
+    class ChaperonedEnqueueRequest(BaseModel):
+        topics: list[str] = Field(default_factory=list, max_length=5)
+        intent: str = Field(default="honest conversation", max_length=120)
+        bio: str = Field(default="", max_length=300)
+
+    @app.post("/v1/chaperoned/enqueue")
+    async def chaperoned_enqueue(
+        body: ChaperonedEnqueueRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Enter the human-curated chaperoned lobby (never auto-matched by random roulette)."""
+        if actor.role != "public_user" or not actor.user_id:
+            raise HTTPException(403, "Requires public_user token from /v1/public/register")
+
+        clean_topics = [t.strip().lower()[:32] for t in body.topics if t.strip()]
+        ctx = {
+            "mode": "curated_chaperoned",
+            "intent": body.intent.strip()[:120],
+            "bio": body.bio.strip()[:300],
+        }
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            user = await conn.fetchrow(
+                """
+                SELECT id, age_verified_18, banned_at, cooldown_until,
+                       reputation_score, created_at
+                FROM public_users
+                WHERE id = $1
+                """,
+                actor.user_id,
+            )
+            if not user or not user["age_verified_18"]:
+                raise HTTPException(403, "Unverified public user")
+            if user["banned_at"] is not None:
+                raise HTTPException(403, "Account is banned")
+            if user["cooldown_until"] and user["cooldown_until"] > datetime.now(timezone.utc):
+                raise HTTPException(429, "Account is in moderation cooldown")
+
+            if not await check_roulette_rate(
+                conn,
+                tenant_id=actor.tenant_id,
+                requester_id=actor.user_id,
+                max_sessions=request.app.state.settings.roulette_rate_max_sessions,
+                window_seconds=request.app.state.settings.roulette_rate_window_seconds,
+            ):
+                raise HTTPException(429, "Rate limit exceeded; slow down")
+
+            q = await conn.fetchrow(
+                """
+                SELECT q.id, q.tenant_id, q.initial_mode, q.join_gate_mode, rp.recording_mode
+                FROM queues q
+                JOIN tenants t ON t.id = q.tenant_id
+                JOIN retention_policies rp
+                  ON rp.tenant_id = q.tenant_id AND rp.id = q.retention_policy_id
+                WHERE q.tenant_id = $1
+                  AND q.name = 'public-chaperoned'
+                  AND q.matching_mode = 'curated_chaperoned'
+                """,
+                actor.tenant_id,
+            )
+            if not q:
+                raise HTTPException(404, "Curated chaperoned queue not found")
+
+            consent_status = (
+                "not_required" if q["recording_mode"] == "disabled" else "pending"
+            )
+            join_gate_status, peer_blurred = _initial_join_gate(q["join_gate_mode"])
+            cfg = request.app.state.settings
+            cadence_s = compute_moderation_cadence_seconds(
+                reputation_score=user["reputation_score"],
+                account_age_seconds=(
+                    datetime.now(timezone.utc) - user["created_at"]
+                ).total_seconds(),
+                burst_active=False,
+                trusted_reputation_threshold=cfg.moderation_trusted_reputation_threshold,
+                trust_account_age_seconds=cfg.moderation_trust_account_age_seconds,
+                trusted_cadence_seconds=cfg.moderation_trusted_cadence_seconds,
+                lowtrust_cadence_seconds=cfg.moderation_lowtrust_cadence_seconds,
+                burst_cadence_seconds=cfg.moderation_burst_cadence_seconds,
+            )
+
+            session = await conn.fetchrow(
+                """
+                INSERT INTO sessions (
+                    tenant_id, queue_id, requester_id, topics, context,
+                    caller_consent_status, agent_consent_status, consent_status,
+                    join_gate_status, peer_blurred, moderation_cadence_seconds
+                )
+                VALUES ($1, $2, $3, $4, $5::jsonb, $6, 'not_required', $6, $7, $8, $9)
+                RETURNING id, state, join_gate_status, peer_blurred
+                """,
+                q["tenant_id"],
+                q["id"],
+                actor.user_id,
+                clean_topics,
+                json.dumps(ctx),
+                consent_status,
+                join_gate_status,
+                peer_blurred,
+                cadence_s,
+            )
+
+        session_jwt = issue_actor_jwt(
+            ActorClaims(
+                tenant_id=q["tenant_id"],
+                session_id=session["id"],
+                user_id=actor.user_id,
+                identity=f"caller_{session['id']}",
+                role="caller",
+            ),
+            request.app.state.settings.app_jwt_secret,
+        )
+        return {
+            "session_id": str(session["id"]),
+            "session_token": session_jwt,
+            "state": session["state"],
+            "matching_mode": "curated_chaperoned",
+            "initial_mode": q["initial_mode"],
+            "join_gate_mode": q["join_gate_mode"],
+            "join_gate_status": session["join_gate_status"],
+            "peer_blurred": session["peer_blurred"],
+            "topics": clean_topics,
+            "intent": ctx["intent"],
+        }
+
+    @app.get("/v1/chaperone/lobby")
+    async def list_chaperone_lobby(
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Matchmaker view of waiting candidates in curated_chaperoned queues."""
+        if actor.role != "chaperone" or not actor.chaperone_id:
+            raise HTTPException(403, "Requires chaperone token")
+
+        async with request.app.state.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT s.id AS session_id, s.requester_id AS user_id,
+                       pu.display_name, pu.reputation_score, pu.strike_count,
+                       s.topics, s.context, s.join_gate_status, s.created_at
+                FROM sessions s
+                JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                JOIN public_users pu ON pu.id = s.requester_id
+                WHERE s.tenant_id = $1
+                  AND q.matching_mode = 'curated_chaperoned'
+                  AND s.state = 'queued'
+                  AND pu.banned_at IS NULL
+                ORDER BY (s.join_gate_status = 'passed')::INT DESC, s.created_at ASC
+                """,
+                actor.tenant_id,
+            )
+
+        candidates = []
+        for r in rows:
+            ctx = json.loads(r["context"]) if isinstance(r["context"], str) else (r["context"] or {})
+            candidates.append(
+                {
+                    "session_id": str(r["session_id"]),
+                    "user_id": str(r["user_id"]),
+                    "display_name": r["display_name"],
+                    "reputation_score": r["reputation_score"],
+                    "strike_count": r["strike_count"],
+                    "topics": list(r["topics"] or []),
+                    "intent": ctx.get("intent", ""),
+                    "bio": ctx.get("bio", ""),
+                    "join_gate_status": r["join_gate_status"],
+                    "ready_to_pair": r["join_gate_status"] == "passed",
+                    "queued_at": r["created_at"].isoformat(),
+                }
+            )
+        return {"candidates": candidates}
+
+    class ChaperonePairRequest(BaseModel):
+        session_a_id: UUID
+        session_b_id: UUID
+        intro_note: str = Field(
+            default="Welcome! Your matchmaker is visibly chaperoning this meeting to keep the conversation clean and honest.",
+            max_length=400,
+        )
+
+    @app.post("/v1/chaperone/pair")
+    async def chaperone_create_pair(
+        body: ChaperonePairRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Human matchmaker pairs two waiting candidates and creates a visibly chaperoned room + 3-way message thread."""
+        if actor.role != "chaperone" or not actor.chaperone_id or not actor.user_id:
+            raise HTTPException(403, "Requires chaperone token")
+        if body.session_a_id == body.session_b_id:
+            raise HTTPException(400, "Cannot pair a session with itself")
+
+        # Deterministic lock ordering
+        first_sid, second_sid = (
+            (body.session_a_id, body.session_b_id)
+            if str(body.session_a_id) < str(body.session_b_id)
+            else (body.session_b_id, body.session_a_id)
+        )
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            chap = await conn.fetchrow(
+                "SELECT id, user_id, display_name FROM chaperones WHERE tenant_id = $1 AND id = $2 AND active = TRUE",
+                actor.tenant_id,
+                actor.chaperone_id,
+            )
+            if not chap:
+                raise HTTPException(403, "Chaperone account inactive")
+
+            sessions_rows = await conn.fetch(
+                """
+                SELECT s.id, s.tenant_id, s.queue_id, s.requester_id, s.state,
+                       s.join_gate_status, q.matching_mode, q.join_gate_mode,
+                       pu.display_name
+                FROM sessions s
+                JOIN queues q ON q.tenant_id = s.tenant_id AND q.id = s.queue_id
+                JOIN public_users pu ON pu.id = s.requester_id
+                WHERE s.tenant_id = $1 AND s.id IN ($2, $3)
+                ORDER BY s.id ASC
+                FOR UPDATE OF s
+                """,
+                actor.tenant_id,
+                first_sid,
+                second_sid,
+            )
+            if len(sessions_rows) != 2:
+                raise HTTPException(404, "One or both candidate sessions not found")
+
+            by_id = {r["id"]: r for r in sessions_rows}
+            sa = by_id[body.session_a_id]
+            sb = by_id[body.session_b_id]
+
+            for s in (sa, sb):
+                if s["matching_mode"] != "curated_chaperoned":
+                    raise HTTPException(400, "Both sessions must be in a curated_chaperoned queue")
+                if s["state"] != "queued":
+                    raise HTTPException(409, f"Session {s['id']} is no longer queued ('{s['state']}')")
+                if s["join_gate_mode"] == "pre_match" and s["join_gate_status"] != "passed":
+                    raise HTTPException(412, f"Session {s['id']} has not passed the safety join gate")
+
+            if sa["requester_id"] == sb["requester_id"]:
+                raise HTTPException(400, "Cannot pair the same user with themselves")
+
+            if await is_blocked_between(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_a=sa["requester_id"],
+                user_b=sb["requester_id"],
+            ):
+                raise HTTPException(409, "Cannot pair users who have an active block between them")
+
+            room_name = f"t_{actor.tenant_id}_chap_{secrets.token_hex(6)}"
+            intro_text = body.intro_note.strip()
+
+            # 1. Create persistent 3-way visibly chaperoned conversation
+            conv_id = await conn.fetchval(
+                """
+                INSERT INTO conversations (
+                    tenant_id, kind, title, chaperone_user_id, chaperone_display_name
+                )
+                VALUES ($1, 'chaperoned', $2, $3, $4)
+                RETURNING id
+                """,
+                actor.tenant_id,
+                f"{sa['display_name']} & {sb['display_name']} (Chaperoned by {chap['display_name']})",
+                chap["user_id"],
+                chap["display_name"],
+            )
+            for uid, dname, mrole in [
+                (sa["requester_id"], sa["display_name"], "participant"),
+                (sb["requester_id"], sb["display_name"], "participant"),
+                (chap["user_id"], chap["display_name"], "chaperone"),
+            ]:
+                await conn.execute(
+                    """
+                    INSERT INTO conversation_members (conversation_id, user_id, display_name, member_role)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (conversation_id, user_id) DO NOTHING
+                    """,
+                    conv_id,
+                    uid,
+                    dname,
+                    mrole,
+                )
+
+            # 2. Match both sessions into the chaperoned SFU room
+            await conn.execute(
+                """
+                UPDATE sessions
+                SET state = 'matched',
+                    room_name = $1,
+                    peer_session_id = CASE WHEN id = $2 THEN $3 ELSE $2 END,
+                    peer_blurred = FALSE,
+                    matched_at = NOW(),
+                    reserved_until = NOW() + make_interval(secs => $4)
+                WHERE tenant_id = $5 AND id IN ($2, $3)
+                """,
+                room_name,
+                sa["id"],
+                sb["id"],
+                max(60, request.app.state.settings.reservation_ttl_seconds),
+                actor.tenant_id,
+            )
+
+            # 3. Create chaperoned_meetings row + backlink conversation.meeting_id
+            meeting_id = await conn.fetchval(
+                """
+                INSERT INTO chaperoned_meetings (
+                    tenant_id, chaperone_id, session_a_id, session_b_id,
+                    user_a_id, user_b_id, room_name, conversation_id,
+                    intro_note, chaperone_visible
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
+                RETURNING id
+                """,
+                actor.tenant_id,
+                chap["id"],
+                sa["id"],
+                sb["id"],
+                sa["requester_id"],
+                sb["requester_id"],
+                room_name,
+                conv_id,
+                intro_text,
+            )
+            await conn.execute(
+                "UPDATE conversations SET meeting_id = $2 WHERE id = $1",
+                conv_id,
+                meeting_id,
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO chaperone_actions (tenant_id, meeting_id, chaperone_id, action_type, note)
+                VALUES ($1, $2, $3, 'pair_created', $4)
+                """,
+                actor.tenant_id,
+                meeting_id,
+                chap["id"],
+                intro_text,
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO match_history (tenant_id, user_a, user_b, last_matched_at)
+                VALUES ($1, LEAST($2::UUID, $3::UUID), GREATEST($2::UUID, $3::UUID), NOW())
+                ON CONFLICT (tenant_id, user_a, user_b)
+                DO UPDATE SET last_matched_at = EXCLUDED.last_matched_at
+                """,
+                actor.tenant_id,
+                sa["requester_id"],
+                sb["requester_id"],
+            )
+
+            welcome_msg, recipient_ids, _ = await persist_message_tx(
+                conn,
+                conversation_id=conv_id,
+                sender_user_id=chap["user_id"],
+                sender_role="chaperone",
+                sender_display_name=chap["display_name"],
+                message_type="chaperone_notice",
+                body=intro_text,
+            )
+
+        await request.app.state.messaging_hub.broadcast_to_users(
+            recipient_ids,
+            {
+                "type": "chaperone.event",
+                "event": "meeting_paired",
+                "meeting_id": str(meeting_id),
+                "room_name": room_name,
+                "conversation_id": str(conv_id),
+                "chaperone_display_name": chap["display_name"],
+                "chaperone_visible": True,
+                "intro_note": intro_text,
+                "message": welcome_msg,
+            },
+        )
+
+        return {
+            "meeting_id": str(meeting_id),
+            "room_name": room_name,
+            "conversation_id": str(conv_id),
+            "session_a_id": str(sa["id"]),
+            "session_b_id": str(sb["id"]),
+            "user_a_display_name": sa["display_name"],
+            "user_b_display_name": sb["display_name"],
+            "chaperone_display_name": chap["display_name"],
+            "chaperone_visible": True,
+            "intro_note": intro_text,
+            "status": "active",
+        }
+
+    @app.get("/v1/chaperone/meetings")
+    async def list_chaperone_meetings(
+        request: Request,
+        status: str | None = Query(default=None),
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role != "chaperone" or not actor.chaperone_id:
+            raise HTTPException(403, "Requires chaperone token")
+
+        async with request.app.state.pool.acquire() as conn:
+            if status:
+                rows = await conn.fetch(
+                    """
+                    SELECT cm.*, pua.display_name AS user_a_name, pub.display_name AS user_b_name
+                    FROM chaperoned_meetings cm
+                    JOIN public_users pua ON pua.id = cm.user_a_id
+                    JOIN public_users pub ON pub.id = cm.user_b_id
+                    WHERE cm.tenant_id = $1 AND cm.chaperone_id = $2 AND cm.status = $3
+                    ORDER BY cm.created_at DESC
+                    """,
+                    actor.tenant_id,
+                    actor.chaperone_id,
+                    status,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT cm.*, pua.display_name AS user_a_name, pub.display_name AS user_b_name
+                    FROM chaperoned_meetings cm
+                    JOIN public_users pua ON pua.id = cm.user_a_id
+                    JOIN public_users pub ON pub.id = cm.user_b_id
+                    WHERE cm.tenant_id = $1 AND cm.chaperone_id = $2
+                    ORDER BY cm.created_at DESC
+                    """,
+                    actor.tenant_id,
+                    actor.chaperone_id,
+                )
+
+        return {
+            "meetings": [
+                {
+                    "meeting_id": str(r["id"]),
+                    "room_name": r["room_name"],
+                    "conversation_id": str(r["conversation_id"]) if r["conversation_id"] else None,
+                    "session_a_id": str(r["session_a_id"]),
+                    "session_b_id": str(r["session_b_id"]),
+                    "user_a_id": str(r["user_a_id"]),
+                    "user_b_id": str(r["user_b_id"]),
+                    "user_a_display_name": r["user_a_name"],
+                    "user_b_display_name": r["user_b_name"],
+                    "chaperone_visible": r["chaperone_visible"],
+                    "chaperone_joined": r["chaperone_joined"],
+                    "chaperone_speaking": r["chaperone_speaking"],
+                    "status": r["status"],
+                    "intro_note": r["intro_note"],
+                    "end_reason": r["end_reason"],
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+        }
+
+    @app.get("/v1/chaperoned/meetings/by-session/{session_id}")
+    async def get_chaperoned_meeting_by_session(
+        session_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if actor.role != "caller" or actor.session_id != session_id:
+            raise HTTPException(403, "Token not scoped to this session")
+
+        async with request.app.state.pool.acquire() as conn:
+            m = await conn.fetchrow(
+                """
+                SELECT cm.*,
+                       c.display_name AS chaperone_name,
+                       c.bio AS chaperone_bio,
+                       pua.display_name AS user_a_name,
+                       pub.display_name AS user_b_name
+                FROM chaperoned_meetings cm
+                JOIN chaperones c ON c.tenant_id = cm.tenant_id AND c.id = cm.chaperone_id
+                JOIN public_users pua ON pua.id = cm.user_a_id
+                JOIN public_users pub ON pub.id = cm.user_b_id
+                WHERE cm.tenant_id = $1
+                  AND (cm.session_a_id = $2 OR cm.session_b_id = $2)
+                ORDER BY cm.created_at DESC
+                LIMIT 1
+                """,
+                actor.tenant_id,
+                session_id,
+            )
+            if not m:
+                raise HTTPException(404, "No chaperoned meeting found for session")
+
+            actions = await conn.fetch(
+                """
+                SELECT action_type, note, created_at
+                FROM chaperone_actions
+                WHERE meeting_id = $1
+                ORDER BY created_at ASC
+                """,
+                m["id"],
+            )
+
+        is_a = m["session_a_id"] == session_id
+        return {
+            "meeting_id": str(m["id"]),
+            "room_name": m["room_name"],
+            "conversation_id": str(m["conversation_id"]) if m["conversation_id"] else None,
+            "status": m["status"],
+            "intro_note": m["intro_note"],
+            "end_reason": m["end_reason"],
+            "chaperone_visible": bool(m["chaperone_visible"]),
+            "chaperone_display_name": m["chaperone_name"],
+            "chaperone_bio": m["chaperone_bio"],
+            "chaperone_joined": bool(m["chaperone_joined"]),
+            "chaperone_speaking": bool(m["chaperone_speaking"]),
+            "peer_display_name": m["user_b_name"] if is_a else m["user_a_name"],
+            "peer_user_id": str(m["user_b_id"] if is_a else m["user_a_id"]),
+            "actions": [
+                {
+                    "action_type": a["action_type"],
+                    "note": a["note"],
+                    "created_at": a["created_at"].isoformat(),
+                }
+                for a in actions
+            ],
+        }
+
+    @app.post("/v1/chaperone/meetings/{meeting_id}/token")
+    async def mint_chaperone_room_token(
+        meeting_id: UUID,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Mint a VISIBLE LiveKit SFU token so the chaperone supervises transparently."""
+        if actor.role != "chaperone" or not actor.chaperone_id or not actor.user_id:
+            raise HTTPException(403, "Requires chaperone token")
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            m = await conn.fetchrow(
+                """
+                SELECT cm.*, c.display_name AS chaperone_name
+                FROM chaperoned_meetings cm
+                JOIN chaperones c ON c.tenant_id = cm.tenant_id AND c.id = cm.chaperone_id
+                WHERE cm.tenant_id = $1 AND cm.id = $2
+                FOR UPDATE OF cm
+                """,
+                actor.tenant_id,
+                meeting_id,
+            )
+            if not m:
+                raise HTTPException(404, "Chaperoned meeting not found")
+            if m["chaperone_id"] != actor.chaperone_id:
+                raise HTTPException(403, "Chaperone not assigned to this meeting")
+            if m["status"] not in ("active", "paused"):
+                raise HTTPException(409, f"Meeting is '{m['status']}' and cannot be joined")
+
+            await conn.execute(
+                "UPDATE chaperoned_meetings SET chaperone_joined = TRUE WHERE id = $1",
+                meeting_id,
+            )
+            await conn.execute(
+                """
+                INSERT INTO chaperone_actions (tenant_id, meeting_id, chaperone_id, action_type, note)
+                VALUES ($1, $2, $3, 'joined_room', 'Chaperone joined room visibly to supervise')
+                """,
+                actor.tenant_id,
+                meeting_id,
+                actor.chaperone_id,
+            )
+
+            notice_msg = None
+            recipient_ids: list[UUID] = []
+            if m["conversation_id"]:
+                notice_msg, recipient_ids, _ = await persist_message_tx(
+                    conn,
+                    conversation_id=m["conversation_id"],
+                    sender_user_id=actor.user_id,
+                    sender_role="system",
+                    sender_display_name=m["chaperone_name"],
+                    message_type="system",
+                    body=f"{m['chaperone_name']} is now present in the meeting room.",
+                )
+
+        # Visible chaperone grant (hidden=False) — transparent supervision!
+        can_speak = bool(m["chaperone_speaking"])
+        lk_jwt = request.app.state.livekit.mint_token(
+            identity=actor.identity,
+            room_name=m["room_name"],
+            can_publish=can_speak,
+            can_subscribe=True,
+            can_publish_data=True,
+            can_publish_sources=["microphone", "camera"] if can_speak else None,
+            hidden=False,
+        )
+
+        if recipient_ids:
+            await request.app.state.messaging_hub.broadcast_to_users(
+                recipient_ids,
+                {
+                    "type": "chaperone.event",
+                    "event": "joined_room",
+                    "meeting_id": str(meeting_id),
+                    "chaperone_display_name": m["chaperone_name"],
+                    "chaperone_visible": True,
+                    "message": notice_msg,
+                },
+            )
+
+        return {
+            "livekit_url": request.app.state.settings.livekit_url,
+            "room_name": m["room_name"],
+            "token": lk_jwt,
+            "hidden": False,
+            "chaperone_visible": True,
+            "chaperone_speaking": can_speak,
+        }
+
+    class ChaperoneInterveneRequest(BaseModel):
+        action: Literal[
+            "warn",
+            "toggle_speak",
+            "mute_participant",
+            "unmute_participant",
+            "terminate",
+        ]
+        note: str = Field(default="", max_length=400)
+        enabled: bool = True
+        target_session_id: UUID | None = None
+        apply_strike: bool = False
+
+    @app.post("/v1/chaperone/meetings/{meeting_id}/intervene")
+    async def chaperone_intervene(
+        meeting_id: UUID,
+        body: ChaperoneInterveneRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Live chaperone moderation controls: warn, speak/intervene, mute/unmute, or terminate meeting."""
+        if actor.role != "chaperone" or not actor.chaperone_id or not actor.user_id:
+            raise HTTPException(403, "Requires chaperone token")
+
+        perm_update: dict[str, Any] | None = None
+        room_to_delete: str | None = None
+        broadcast_event: dict[str, Any] | None = None
+        recipient_ids: list[UUID] = []
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            m = await conn.fetchrow(
+                """
+                SELECT cm.*, c.display_name AS chaperone_name
+                FROM chaperoned_meetings cm
+                JOIN chaperones c ON c.tenant_id = cm.tenant_id AND c.id = cm.chaperone_id
+                WHERE cm.tenant_id = $1 AND cm.id = $2
+                FOR UPDATE OF cm
+                """,
+                actor.tenant_id,
+                meeting_id,
+            )
+            if not m:
+                raise HTTPException(404, "Chaperoned meeting not found")
+            if m["chaperone_id"] != actor.chaperone_id:
+                raise HTTPException(403, "Chaperone not assigned to this meeting")
+            if m["status"] not in ("active", "paused"):
+                raise HTTPException(409, f"Meeting already '{m['status']}'")
+
+            target_user_id: UUID | None = None
+            if body.target_session_id is not None:
+                if body.target_session_id == m["session_a_id"]:
+                    target_user_id = m["user_a_id"]
+                elif body.target_session_id == m["session_b_id"]:
+                    target_user_id = m["user_b_id"]
+                else:
+                    raise HTTPException(400, "target_session_id is not in this meeting")
+
+            if body.action == "warn":
+                warn_text = body.note.strip() or "Please keep the conversation clean, respectful, and honest."
+                action_type = "warning_sent"
+                notice_text = f"Chaperone reminder: {warn_text}"
+            elif body.action == "toggle_speak":
+                action_type = "speak_enabled" if body.enabled else "speak_disabled"
+                await conn.execute(
+                    "UPDATE chaperoned_meetings SET chaperone_speaking = $2 WHERE id = $1",
+                    meeting_id,
+                    body.enabled,
+                )
+                perm_update = {
+                    "room_name": m["room_name"],
+                    "identity": actor.identity,
+                    "can_publish": body.enabled,
+                    "can_subscribe": True,
+                    "can_publish_data": True,
+                    "can_publish_sources": ["microphone", "camera"] if body.enabled else [],
+                    "hidden": False,
+                }
+                notice_text = (
+                    f"{m['chaperone_name']} enabled mic/camera to speak with the room."
+                    if body.enabled
+                    else f"{m['chaperone_name']} returned to silent visible supervision."
+                )
+            elif body.action in ("mute_participant", "unmute_participant"):
+                if not body.target_session_id:
+                    raise HTTPException(400, "target_session_id is required to mute/unmute a participant")
+                unmuting = body.action == "unmute_participant"
+                action_type = "participant_unmuted" if unmuting else "participant_muted"
+                perm_update = {
+                    "room_name": m["room_name"],
+                    "identity": f"caller_{body.target_session_id}",
+                    "can_publish": unmuting,
+                    "can_subscribe": True,
+                    "can_publish_data": True,
+                    "can_publish_sources": ["microphone", "camera"] if unmuting else [],
+                    "hidden": False,
+                }
+                reason_suffix = f" ({body.note.strip()})" if body.note.strip() else ""
+                notice_text = (
+                    f"Chaperone unmuted a participant{reason_suffix}."
+                    if unmuting
+                    else f"Chaperone muted a participant to keep the conversation clean{reason_suffix}."
+                )
+            else:
+                # terminate
+                reason = body.note.strip() or "Meeting ended by chaperone for guideline compliance"
+                action_type = "meeting_terminated"
+                room_to_delete = m["room_name"]
+                await conn.execute(
+                    """
+                    UPDATE chaperoned_meetings
+                    SET status = 'terminated_by_chaperone',
+                        end_reason = $2,
+                        ended_at = NOW()
+                    WHERE id = $1
+                    """,
+                    meeting_id,
+                    reason,
+                )
+                await conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = 'ended', ended_at = COALESCE(ended_at, NOW()), reserved_until = NULL
+                    WHERE tenant_id = $1 AND id IN ($2, $3) AND state NOT IN ('ended', 'abandoned')
+                    """,
+                    actor.tenant_id,
+                    m["session_a_id"],
+                    m["session_b_id"],
+                )
+                if body.apply_strike and target_user_id is not None:
+                    await conn.execute(
+                        """
+                        UPDATE public_users
+                        SET strike_count = strike_count + 1,
+                            reputation_score = GREATEST(reputation_score - 25, 0),
+                            cooldown_until = NOW() + INTERVAL '30 minutes',
+                            banned_at = CASE WHEN strike_count + 1 >= 3 THEN NOW() ELSE banned_at END
+                        WHERE id = $1
+                        """,
+                        target_user_id,
+                    )
+                notice_text = f"Meeting terminated by chaperone: {reason}"
+
+            await conn.execute(
+                """
+                INSERT INTO chaperone_actions (
+                    tenant_id, meeting_id, chaperone_id, action_type, target_user_id, note
+                )
+                VALUES ($1, $2, $3, $4, $5, $6)
+                """,
+                actor.tenant_id,
+                meeting_id,
+                actor.chaperone_id,
+                action_type,
+                target_user_id,
+                body.note.strip() or notice_text,
+            )
+
+            notice_msg = None
+            if m["conversation_id"]:
+                notice_msg, recipient_ids, _ = await persist_message_tx(
+                    conn,
+                    conversation_id=m["conversation_id"],
+                    sender_user_id=actor.user_id,
+                    sender_role="chaperone",
+                    sender_display_name=m["chaperone_name"],
+                    message_type="chaperone_notice",
+                    body=notice_text,
+                )
+
+            broadcast_event = {
+                "type": "chaperone.event",
+                "event": action_type,
+                "meeting_id": str(meeting_id),
+                "chaperone_display_name": m["chaperone_name"],
+                "note": notice_text,
+                "message": notice_msg,
+            }
+
+        if perm_update is not None:
+            await request.app.state.livekit.update_participant_permissions(**perm_update)
+
+        if room_to_delete:
+            try:
+                await request.app.state.livekit.delete_room(room_name=room_to_delete)
+            except Exception:
+                pass
+
+        if recipient_ids and broadcast_event is not None:
+            await request.app.state.messaging_hub.broadcast_to_users(
+                recipient_ids, broadcast_event
+            )
+
+        return {
+            "meeting_id": str(meeting_id),
+            "action": body.action,
+            "action_type": action_type,
+            "note": notice_text,
+            "room_deleted": room_to_delete is not None,
+        }
+
+    # ---------- 14. Persistent SMS / WhatsApp-Style Messaging & WebSocket ----------
+
+    class CreateDirectConversationRequest(BaseModel):
+        peer_user_id: UUID
+
+    @app.post("/v1/conversations/direct")
+    async def create_or_get_direct_conversation(
+        body: CreateDirectConversationRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Open or fetch a canonical 1:1 SMS/WhatsApp-style direct thread (respects user_blocks)."""
+        if not actor.user_id:
+            raise HTTPException(403, "User identity required for messaging")
+        if body.peer_user_id == actor.user_id:
+            raise HTTPException(400, "Cannot create a direct conversation with yourself")
+
+        pair_key = direct_pair_key(actor.user_id, body.peer_user_id)
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            me = await conn.fetchrow(
+                "SELECT id, display_name, banned_at FROM public_users WHERE id = $1",
+                actor.user_id,
+            )
+            peer = await conn.fetchrow(
+                "SELECT id, display_name, banned_at FROM public_users WHERE id = $1",
+                body.peer_user_id,
+            )
+            if not me or me["banned_at"] is not None:
+                raise HTTPException(403, "Account is not eligible for messaging")
+            if not peer or peer["banned_at"] is not None:
+                raise HTTPException(404, "Recipient user not found")
+
+            if await is_blocked_between(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_a=actor.user_id,
+                user_b=body.peer_user_id,
+            ):
+                raise HTTPException(403, "Messaging is blocked between these users")
+
+            conv = await conn.fetchrow(
+                """
+                SELECT id, kind, title, created_at
+                FROM conversations
+                WHERE tenant_id = $1 AND kind = 'direct' AND direct_pair_key = $2
+                """,
+                actor.tenant_id,
+                pair_key,
+            )
+            if not conv:
+                conv = await conn.fetchrow(
+                    """
+                    INSERT INTO conversations (tenant_id, kind, direct_pair_key, title)
+                    VALUES ($1, 'direct', $2, $3)
+                    RETURNING id, kind, title, created_at
+                    """,
+                    actor.tenant_id,
+                    pair_key,
+                    f"{me['display_name']} & {peer['display_name']}",
+                )
+                for uid, dname in [
+                    (me["id"], me["display_name"]),
+                    (peer["id"], peer["display_name"]),
+                ]:
+                    await conn.execute(
+                        """
+                        INSERT INTO conversation_members (conversation_id, user_id, display_name, member_role)
+                        VALUES ($1, $2, $3, 'participant')
+                        ON CONFLICT (conversation_id, user_id) DO NOTHING
+                        """,
+                        conv["id"],
+                        uid,
+                        dname,
+                    )
+
+        return {
+            "conversation_id": str(conv["id"]),
+            "kind": conv["kind"],
+            "title": conv["title"],
+            "peer_user_id": str(peer["id"]),
+            "peer_display_name": peer["display_name"],
+            "created_at": conv["created_at"].isoformat(),
+        }
+
+    @app.get("/v1/conversations")
+    async def list_conversations(
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Inbox view: returns all direct and chaperoned conversations with last message & unread count."""
+        if not actor.user_id:
+            raise HTTPException(403, "User identity required")
+
+        async with request.app.state.pool.acquire() as conn:
+            convs = await conn.fetch(
+                """
+                SELECT c.id, c.kind, c.title, c.meeting_id, c.chaperone_user_id,
+                       c.chaperone_display_name, c.last_message_at, c.created_at,
+                       (
+                           SELECT COUNT(*)
+                           FROM message_receipts mr
+                           JOIN messages m ON m.id = mr.message_id
+                           WHERE m.conversation_id = c.id
+                             AND mr.user_id = $2
+                             AND mr.read_at IS NULL
+                       ) AS unread_count
+                FROM conversations c
+                JOIN conversation_members cm
+                  ON cm.conversation_id = c.id AND cm.user_id = $2
+                WHERE c.tenant_id = $1
+                ORDER BY COALESCE(c.last_message_at, c.created_at) DESC
+                """,
+                actor.tenant_id,
+                actor.user_id,
+            )
+            conv_ids = [r["id"] for r in convs]
+            members_by_conv: dict[UUID, list[dict[str, Any]]] = {}
+            last_msg_by_conv: dict[UUID, dict[str, Any]] = {}
+            if conv_ids:
+                m_rows = await conn.fetch(
+                    """
+                    SELECT conversation_id, user_id, display_name, member_role
+                    FROM conversation_members
+                    WHERE conversation_id = ANY($1::uuid[])
+                    ORDER BY joined_at ASC
+                    """,
+                    conv_ids,
+                )
+                for mr in m_rows:
+                    members_by_conv.setdefault(mr["conversation_id"], []).append(
+                        {
+                            "user_id": str(mr["user_id"]),
+                            "display_name": mr["display_name"],
+                            "member_role": mr["member_role"],
+                        }
+                    )
+                lm_rows = await conn.fetch(
+                    """
+                    SELECT DISTINCT ON (conversation_id) *
+                    FROM messages
+                    WHERE conversation_id = ANY($1::uuid[])
+                    ORDER BY conversation_id, created_at DESC, id DESC
+                    """,
+                    conv_ids,
+                )
+                for lm in lm_rows:
+                    last_msg_by_conv[lm["conversation_id"]] = serialize_message(lm)
+
+        return {
+            "conversations": [
+                {
+                    "conversation_id": str(c["id"]),
+                    "kind": c["kind"],
+                    "title": c["title"],
+                    "meeting_id": str(c["meeting_id"]) if c["meeting_id"] else None,
+                    "chaperone_user_id": str(c["chaperone_user_id"]) if c["chaperone_user_id"] else None,
+                    "chaperone_display_name": c["chaperone_display_name"],
+                    "unread_count": int(c["unread_count"] or 0),
+                    "members": members_by_conv.get(c["id"], []),
+                    "last_message": last_msg_by_conv.get(c["id"]),
+                    "last_message_at": (
+                        c["last_message_at"].isoformat() if c["last_message_at"] else None
+                    ),
+                    "created_at": c["created_at"].isoformat(),
+                }
+                for c in convs
+            ]
+        }
+
+    @app.get("/v1/conversations/{conversation_id}/messages")
+    async def list_conversation_messages(
+        conversation_id: UUID,
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if not actor.user_id:
+            raise HTTPException(403, "User identity required")
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            member = await conn.fetchrow(
+                """
+                SELECT cm.user_id
+                FROM conversation_members cm
+                JOIN conversations c ON c.id = cm.conversation_id
+                WHERE cm.conversation_id = $1 AND cm.user_id = $2 AND c.tenant_id = $3
+                """,
+                conversation_id,
+                actor.user_id,
+                actor.tenant_id,
+            )
+            if not member:
+                raise HTTPException(403, "Not a member of this conversation")
+
+            # Mark fetched messages as delivered to this recipient
+            delivered_ids = await conn.fetch(
+                """
+                UPDATE message_receipts mr
+                SET delivered_at = NOW()
+                FROM messages m
+                WHERE mr.message_id = m.id
+                  AND m.conversation_id = $1
+                  AND mr.user_id = $2
+                  AND mr.delivered_at IS NULL
+                RETURNING mr.message_id
+                """,
+                conversation_id,
+                actor.user_id,
+            )
+            if delivered_ids:
+                await conn.execute(
+                    """
+                    UPDATE messages
+                    SET status = 'delivered'
+                    WHERE id = ANY($1::uuid[]) AND status = 'sent'
+                    """,
+                    [r["message_id"] for r in delivered_ids],
+                )
+
+            rows = await conn.fetch(
+                """
+                SELECT * FROM (
+                    SELECT * FROM messages
+                    WHERE conversation_id = $1
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT $2
+                ) sub
+                ORDER BY created_at ASC, id ASC
+                """,
+                conversation_id,
+                limit,
+            )
+
+        return {"messages": [serialize_message(r) for r in rows]}
+
+    class SendMessageRequest(BaseModel):
+        body: str = Field(..., min_length=1, max_length=4000)
+        client_msg_id: str | None = Field(default=None, max_length=128)
+
+    async def _send_conversation_message(
+        *,
+        app_ref: FastAPI,
+        tenant_id: UUID,
+        conversation_id: UUID,
+        sender_user_id: UUID,
+        body_text: str,
+        client_msg_id: str | None = None,
+    ) -> dict[str, Any]:
+        clean_body = body_text.strip()
+        if not clean_body:
+            raise HTTPException(400, "Message body cannot be blank")
+
+        async with app_ref.state.pool.acquire() as conn, conn.transaction():
+            conv = await conn.fetchrow(
+                "SELECT id, tenant_id, kind FROM conversations WHERE id = $1 AND tenant_id = $2",
+                conversation_id,
+                tenant_id,
+            )
+            if not conv:
+                raise HTTPException(404, "Conversation not found")
+
+            mem = await conn.fetchrow(
+                """
+                SELECT user_id, display_name, member_role
+                FROM conversation_members
+                WHERE conversation_id = $1 AND user_id = $2
+                """,
+                conversation_id,
+                sender_user_id,
+            )
+            if not mem:
+                raise HTTPException(403, "Not a member of this conversation")
+
+            # Enforce bidirectional blocklist on direct threads
+            if conv["kind"] == "direct":
+                other_id = await conn.fetchval(
+                    """
+                    SELECT user_id FROM conversation_members
+                    WHERE conversation_id = $1 AND user_id != $2
+                    LIMIT 1
+                    """,
+                    conversation_id,
+                    sender_user_id,
+                )
+                if other_id and await is_blocked_between(
+                    conn, tenant_id=tenant_id, user_a=sender_user_id, user_b=other_id
+                ):
+                    raise HTTPException(403, "Messaging is blocked between these users")
+
+            msg_type = "chaperone_notice" if mem["member_role"] == "chaperone" else "text"
+            msg, recipient_ids, created_new = await persist_message_tx(
+                conn,
+                conversation_id=conversation_id,
+                sender_user_id=sender_user_id,
+                sender_role=mem["member_role"],
+                sender_display_name=mem["display_name"],
+                message_type=msg_type,
+                body=clean_body,
+                client_msg_id=client_msg_id,
+            )
+
+        if created_new and recipient_ids:
+            delivered_users = await app_ref.state.messaging_hub.broadcast_to_users(
+                recipient_ids,
+                {"type": "message.new", "message": msg},
+            )
+            if delivered_users:
+                async with app_ref.state.pool.acquire() as conn, conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE message_receipts
+                        SET delivered_at = COALESCE(delivered_at, NOW())
+                        WHERE message_id = $1 AND user_id = ANY($2::uuid[])
+                        """,
+                        UUID(msg["id"]),
+                        delivered_users,
+                    )
+                    await conn.execute(
+                        "UPDATE messages SET status = 'delivered' WHERE id = $1 AND status = 'sent'",
+                        UUID(msg["id"]),
+                    )
+                msg["status"] = "delivered"
+                await app_ref.state.messaging_hub.send_to_user(
+                    sender_user_id,
+                    {
+                        "type": "message.receipt",
+                        "conversation_id": str(conversation_id),
+                        "message_id": msg["id"],
+                        "status": "delivered",
+                    },
+                )
+
+        return msg
+
+    @app.post("/v1/conversations/{conversation_id}/messages")
+    async def send_conversation_message(
+        conversation_id: UUID,
+        body: SendMessageRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if not actor.user_id:
+            raise HTTPException(403, "User identity required")
+        return await _send_conversation_message(
+            app_ref=request.app,
+            tenant_id=actor.tenant_id,
+            conversation_id=conversation_id,
+            sender_user_id=actor.user_id,
+            body_text=body.body,
+            client_msg_id=body.client_msg_id,
+        )
+
+    class MarkReadRequest(BaseModel):
+        up_to_message_id: UUID | None = None
+
+    async def _mark_conversation_read(
+        *,
+        app_ref: FastAPI,
+        tenant_id: UUID,
+        conversation_id: UUID,
+        reader_user_id: UUID,
+        up_to_message_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        async with app_ref.state.pool.acquire() as conn, conn.transaction():
+            mem = await conn.fetchrow(
+                """
+                SELECT cm.user_id
+                FROM conversation_members cm
+                JOIN conversations c ON c.id = cm.conversation_id
+                WHERE cm.conversation_id = $1 AND cm.user_id = $2 AND c.tenant_id = $3
+                """,
+                conversation_id,
+                reader_user_id,
+                tenant_id,
+            )
+            if not mem:
+                raise HTTPException(403, "Not a member of this conversation")
+
+            cutoff_ts = None
+            if up_to_message_id is not None:
+                cutoff_ts = await conn.fetchval(
+                    "SELECT created_at FROM messages WHERE id = $1 AND conversation_id = $2",
+                    up_to_message_id,
+                    conversation_id,
+                )
+
+            if cutoff_ts is not None:
+                updated = await conn.fetch(
+                    """
+                    UPDATE message_receipts mr
+                    SET delivered_at = COALESCE(mr.delivered_at, NOW()),
+                        read_at = NOW()
+                    FROM messages m
+                    WHERE mr.message_id = m.id
+                      AND m.conversation_id = $1
+                      AND mr.user_id = $2
+                      AND mr.read_at IS NULL
+                      AND m.created_at <= $3
+                    RETURNING m.id AS message_id, m.sender_user_id
+                    """,
+                    conversation_id,
+                    reader_user_id,
+                    cutoff_ts,
+                )
+            else:
+                updated = await conn.fetch(
+                    """
+                    UPDATE message_receipts mr
+                    SET delivered_at = COALESCE(mr.delivered_at, NOW()),
+                        read_at = NOW()
+                    FROM messages m
+                    WHERE mr.message_id = m.id
+                      AND m.conversation_id = $1
+                      AND mr.user_id = $2
+                      AND mr.read_at IS NULL
+                    RETURNING m.id AS message_id, m.sender_user_id
+                    """,
+                    conversation_id,
+                    reader_user_id,
+                )
+
+            read_ids = [r["message_id"] for r in updated]
+            if read_ids:
+                await conn.execute(
+                    "UPDATE messages SET status = 'read' WHERE id = ANY($1::uuid[])",
+                    read_ids,
+                )
+                await conn.execute(
+                    """
+                    UPDATE conversation_members
+                    SET last_read_message_id = $3, last_read_at = NOW()
+                    WHERE conversation_id = $1 AND user_id = $2
+                    """,
+                    conversation_id,
+                    reader_user_id,
+                    read_ids[-1],
+                )
+
+        sender_ids = list({r["sender_user_id"] for r in updated if r["sender_user_id"] != reader_user_id})
+        if sender_ids:
+            await app_ref.state.messaging_hub.broadcast_to_users(
+                sender_ids,
+                {
+                    "type": "message.receipt",
+                    "conversation_id": str(conversation_id),
+                    "reader_user_id": str(reader_user_id),
+                    "message_ids": [str(mid) for mid in read_ids],
+                    "status": "read",
+                },
+            )
+
+        return {"conversation_id": str(conversation_id), "marked_read": len(read_ids)}
+
+    @app.post("/v1/conversations/{conversation_id}/read")
+    async def mark_conversation_read(
+        conversation_id: UUID,
+        body: MarkReadRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        if not actor.user_id:
+            raise HTTPException(403, "User identity required")
+        return await _mark_conversation_read(
+            app_ref=request.app,
+            tenant_id=actor.tenant_id,
+            conversation_id=conversation_id,
+            reader_user_id=actor.user_id,
+            up_to_message_id=body.up_to_message_id,
+        )
+
+    class ModerateMessageRequest(BaseModel):
+        reason: str = Field(..., min_length=2, max_length=240)
+        redact: bool = True
+
+    @app.post("/v1/conversations/{conversation_id}/messages/{message_id}/moderate")
+    async def chaperone_moderate_message(
+        conversation_id: UUID,
+        message_id: UUID,
+        body: ModerateMessageRequest,
+        request: Request,
+        actor: ActorClaims = Depends(get_actor),
+    ):
+        """Chaperone flags and optionally redacts an abusive/dishonest message in a chaperoned thread."""
+        if actor.role != "chaperone" or not actor.chaperone_id or not actor.user_id:
+            raise HTTPException(403, "Requires chaperone token")
+
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            conv = await conn.fetchrow(
+                """
+                SELECT id, kind, meeting_id, chaperone_user_id
+                FROM conversations
+                WHERE id = $1 AND tenant_id = $2
+                """,
+                conversation_id,
+                actor.tenant_id,
+            )
+            if not conv or conv["kind"] != "chaperoned" or conv["chaperone_user_id"] != actor.user_id:
+                raise HTTPException(403, "Chaperone does not supervise this conversation")
+
+            row = await conn.fetchrow(
+                """
+                UPDATE messages
+                SET flagged = TRUE,
+                    flagged_reason = $3,
+                    redacted = $4
+                WHERE id = $1 AND conversation_id = $2
+                RETURNING *
+                """,
+                message_id,
+                conversation_id,
+                body.reason.strip(),
+                body.redact,
+            )
+            if not row:
+                raise HTTPException(404, "Message not found")
+
+            if conv["meeting_id"]:
+                await conn.execute(
+                    """
+                    INSERT INTO chaperone_actions (
+                        tenant_id, meeting_id, chaperone_id, action_type, target_user_id, note
+                    )
+                    VALUES ($1, $2, $3, 'message_flagged', $4, $5)
+                    """,
+                    actor.tenant_id,
+                    conv["meeting_id"],
+                    actor.chaperone_id,
+                    row["sender_user_id"],
+                    body.reason.strip(),
+                )
+
+            members = await conn.fetch(
+                "SELECT user_id FROM conversation_members WHERE conversation_id = $1",
+                conversation_id,
+            )
+            recipient_ids = [r["user_id"] for r in members]
+
+        serialized = serialize_message(row)
+        await request.app.state.messaging_hub.broadcast_to_users(
+            recipient_ids,
+            {"type": "message.moderated", "message": serialized},
+        )
+        return serialized
+
+    @app.websocket("/v1/messaging/ws")
+    async def messaging_websocket(websocket: WebSocket, token: str = Query(...)):
+        """Real-time SMS/WhatsApp WebSocket: live messages, typing indicators, receipts, chaperone events."""
+        try:
+            actor = decode_actor_jwt(token, websocket.app.state.settings.app_jwt_secret)
+        except HTTPException:
+            await websocket.close(code=1008)
+            return
+
+        if not actor.user_id:
+            await websocket.close(code=1008)
+            return
+
+        hub: MessagingHub = websocket.app.state.messaging_hub
+        await websocket.accept()
+        hub.connect(actor.user_id, websocket)
+        await websocket.send_json({"type": "connected", "user_id": str(actor.user_id)})
+
+        try:
+            while True:
+                data = await websocket.receive_json()
+                ev_type = data.get("type")
+                if ev_type == "ping":
+                    await websocket.send_json({"type": "pong"})
+                elif ev_type == "typing":
+                    conv_id_raw = data.get("conversation_id")
+                    if not conv_id_raw:
+                        continue
+                    try:
+                        conv_id = UUID(str(conv_id_raw))
+                    except ValueError:
+                        continue
+                    async with websocket.app.state.pool.acquire() as conn:
+                        is_mem = await conn.fetchval(
+                            "SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2",
+                            conv_id,
+                            actor.user_id,
+                        )
+                        if not is_mem:
+                            continue
+                        others = await conn.fetch(
+                            "SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND user_id != $2",
+                            conv_id,
+                            actor.user_id,
+                        )
+                    await hub.broadcast_to_users(
+                        [r["user_id"] for r in others],
+                        {
+                            "type": "typing",
+                            "conversation_id": str(conv_id),
+                            "user_id": str(actor.user_id),
+                            "is_typing": bool(data.get("is_typing", True)),
+                        },
+                    )
+                elif ev_type == "send":
+                    conv_id_raw = data.get("conversation_id")
+                    body_text = str(data.get("body", ""))
+                    if not conv_id_raw or not body_text.strip():
+                        await websocket.send_json({"type": "error", "detail": "Invalid send payload"})
+                        continue
+                    try:
+                        msg = await _send_conversation_message(
+                            app_ref=websocket.app,
+                            tenant_id=actor.tenant_id,
+                            conversation_id=UUID(str(conv_id_raw)),
+                            sender_user_id=actor.user_id,
+                            body_text=body_text,
+                            client_msg_id=data.get("client_msg_id"),
+                        )
+                        await websocket.send_json({"type": "message.ack", "message": msg})
+                    except HTTPException as exc:
+                        await websocket.send_json(
+                            {"type": "error", "status": exc.status_code, "detail": exc.detail}
+                        )
+                elif ev_type == "read":
+                    conv_id_raw = data.get("conversation_id")
+                    if not conv_id_raw:
+                        continue
+                    up_to = data.get("up_to_message_id")
+                    try:
+                        res = await _mark_conversation_read(
+                            app_ref=websocket.app,
+                            tenant_id=actor.tenant_id,
+                            conversation_id=UUID(str(conv_id_raw)),
+                            reader_user_id=actor.user_id,
+                            up_to_message_id=UUID(str(up_to)) if up_to else None,
+                        )
+                        await websocket.send_json({"type": "read.ack", **res})
+                    except HTTPException as exc:
+                        await websocket.send_json(
+                            {"type": "error", "status": exc.status_code, "detail": exc.detail}
+                        )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            hub.disconnect(actor.user_id, websocket)
 
     @app.post("/v1/admin/tick", dependencies=[Depends(require_admin)])
     async def admin_tick(request: Request):
